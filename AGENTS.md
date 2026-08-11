@@ -119,7 +119,7 @@ Repeat author response and review until an explicit clean verdict; do not commit
 before it.
 
 Each harness may provide tools for this pattern:
-- **OpenCode:** DeepWork (`/deepwork <task>`) — persistent plan files with mandatory Oracle review gates at plan and phase boundaries, V2 background orchestration. See `~/.config/opencode/AGENTS.md`.
+- **OpenCode:** DeepWork (`/deepwork <task>`) — harness-specific persistent planning and phased execution; the active OpenCode instructions define its review gates, scheduling, and runtime behavior. See `~/.config/opencode/AGENTS.md`.
 - **Other harnesses:** Manual plan files with review prompts, or harness-native structured execution tools.
 
 After completion, record outcomes in wiki `log.md` and promote durable findings to wiki concept/project pages.
@@ -148,8 +148,8 @@ Harness-specific structured execution tools (e.g., OpenCode's DeepWork) implemen
 
 Autonomous agents (scheduled, background, or general-purpose harnesses) can:
 1. Read `wiki/index.md` and `wiki/projects/<project>.md` for active project registry/context
-2. Check `wiki/log.md` for recent activity and `wiki/projects/<project>.md` for project context
-3. Read `wiki/log.md` for recent activity and outcomes
+2. Check `wiki/log.md` for recent activity and outcomes
+3. Follow relevant concept, pattern, and source pages referenced by the index and project page
 4. Write findings to `wiki/` following the Karpathy schema
 5. Delegate coding work to coding harnesses via their integration APIs
 

@@ -34,6 +34,7 @@ These tools must be on your PATH. No external API keys are required by default.
 
 | Tool | Required For | Install |
 |------|-------------|---------|
+| `bash` (≥4) | `bin/bootstrap.sh` installer (macOS: stock `/bin/bash` 3.2 is refused) | `brew install bash` on macOS; preinstalled on Linux |
 | `ffmpeg` | `lecture-scenes.py`, `lecture-clips.py`, `lecture-fusion.py`, `transcribe` (video/audio processing) | `dnf install ffmpeg` or similar |
 | `wget` | `transcribe` (first model download) | `dnf install wget` or similar |
 | `gh` | `pr-integration` skill | `gh auth login` |
@@ -118,8 +119,22 @@ For heavy, multi-phase, or risky tasks, use a structured execution pattern: pers
 ```bash
 cd occams-agentic  # your clone
 git pull
-./bin/bootstrap.sh --update  # preserves wiki/, repos/, scratch/
+./bin/bootstrap.sh --update  # alias for install; idempotent
 ```
+
+Managed files are tracked by sha256 in `~/.agents/.occams-agentic/manifest.json`:
+
+- Unchanged files are skipped; divergent ones are backed up to
+  `.occams-agentic/backups/<UTC stamp>/` (mode 700, newest 5 generations kept)
+  before being replaced.
+- Files dropped from the repo are pruned — user-edited ones are backed up
+  first; unmanaged files (your wiki, repos, scratch, own skills, strays) are
+  never touched.
+- Missing/corrupt/legacy-v1 manifest: nothing is pruned that run; a fresh v2
+  manifest is written.
+
+See [INSTALL.md](INSTALL.md) for the full ownership model, symlink rules,
+dual-manager warnings, and safe uninstall.
 
 ## License
 
