@@ -4,8 +4,9 @@ description: >
   Transcribe speech from audio or video files into text or subtitles (SRT, VTT, TXT, JSON)
   locally with Whisper. Use when the user wants a transcript, subtitles or captions, or a
   quick answer about what was said in a recording, even if they do not say "transcribe."
-  Do not use for what is visible on screen (use video-analysis) or for a structured notes
-  document or write-up of a recording (use take-notes).
+  Do not use for what is visible on screen (use video-analysis), for a structured notes
+  document or write-up of a recording (use take-notes), or for subtitles or audio in a
+  different language (use translate-media).
 compatibility: >
   Requires bash, ffmpeg, and one Whisper backend: whisper.cpp (whisper-cli), the Python
   faster-whisper module, a whisper or whisper-ctranslate2 CLI, or nix with WHISPER_NIX_FLAKE.

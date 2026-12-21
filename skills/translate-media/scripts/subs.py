@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""subs.py - subtitle translation and voice-over toolkit (Python stdlib; `speak` also needs ffmpeg and a TTS command).
+
+  split     cut a subtitle file into numbered passages a translator works through
+  join      rebuild subtitles from the translated passages: timings kept, quality checked
+  translit  convert Serbian text between Cyrillic and Latin script
+  script    merge subtitle cues into whole sentences worth speaking
+  speak     speak each cue with your TTS command at its time and mix it over the original audio
+
+A passage line is `<cue id>| <text>`. The translation returns every id once, with the text for that moment.
+The TTS command is any program that reads text on stdin (or takes it as {text}) and writes a WAV to {out}.
+"""
+
+from __future__ import annotations
+
+import argparse, bisect, json, re, shlex, shutil, subprocess, sys, tempfile, unicodedata, wave
+from pathlib import Path
+
+CUE_RE = re.compile(r"(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[ \t]*-->[ \t]*(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[^\n]*\n(.*?)(?=\n[ \t]*\n|\Z)", re.S)
+TAG_RE = re.compile(r"<[^>]*>|\{\\[^}]*\}")
+LINE_RE = re.compile(r"\s*(\d+)\s*\|(.*)")
+DOUBT = "[?]"  # a translator ends a line with this to ask for a second look
+LINE_CHARS, CUE_CHARS = 42, 84  # one subtitle line, and the two lines a cue may show
+SENTENCE_END = (".", "?", "!", "…", '."', '?"', '!"', ".”", "?”", "!”")
+RATE = 24000  # voice track sample rate (mono, 16-bit)
+# The voice is levelled, then keys a compressor on the original: it drops by a fixed amount (the dry share that `mix`
+# leaves) while the voice speaks and returns in the pauses.
+MIX = ("[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,apad,asplit=2[voice][key];[0:a]aresample=48000[orig];"
+       "[orig][key]sidechaincompress=threshold=0.005:ratio=20:attack=20:release=700:mix={wet:.3f}[bed];"
+       "[bed][voice]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[mix]")
+CYRILLIC = dict(zip("абвгдђежзијклљмнњопрстћуфхцчџш",
+                    ["a", "b", "v", "g", "d", "đ", "e", "ž", "z", "i", "j", "k", "l", "lj", "m", "n", "nj", "o", "p", "r", "s", "t", "ć", "u",
+                     "f", "h", "c", "č", "dž", "š"]))
+LATIN = {lat: cyr for cyr, lat in CYRILLIC.items()}
+
+
+def die(msg: str) -> None:
+    sys.exit(f"Error: {msg}")
+
+
+def existing(raw: str, label: str) -> Path:
+    if not (path := Path(raw)).is_file():
+        die(f"{label} not found: {raw}")
+    return path
+
+
+def load_json(path: Path, label: str):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        die(f"cannot read {label} {path}: {e}")
+
+
+def seconds(raw: object) -> float:
+    parts = str(raw).strip().replace(",", ".").split(":")
+    value = sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts))) if 1 <= len(parts) <= 3 else -1.0
+    if not 0 <= value < float("inf"):
+        raise ValueError(f"invalid time: {raw!r}")
+    return value
+
+
+def clock(sec: float) -> str:
+    s = max(0, int(sec))
+    h, m = divmod(s // 60, 60)
+    return f"{h}:{m:02d}:{s % 60:02d}" if h else f"{m:02d}:{s % 60:02d}"
+
+
+def stamp(sec: float) -> str:
+    ms = max(0, round(sec * 1000))
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def squash(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
+
+
+def read_cues(path: Path) -> list[tuple[float, float, str]]:
+    """(start, end, text) cues from SRT or VTT; markup stripped, rolling-caption repeats dropped."""
+    try:
+        raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, ValueError) as e:
+        die(f"cannot read {path}: {e}")
+    cues, last = [], ""
+    for m in CUE_RE.finditer(raw):
+        fresh = []
+        for line in m.group(3).splitlines():
+            line = " ".join(TAG_RE.sub("", line).split())
+            if line and line != last:
+                fresh.append(line)
+                last = line
+        if fresh:
+            cues.append((seconds(m.group(1)), seconds(m.group(2)), " ".join(fresh)))
+    if not cues:
+        die(f"no subtitle cues found in {path}")
+    return sorted(cues)
+
+
+def load_brief(raw: str | None) -> dict:
+    """The translation brief. The tool reads its glossary, keep list, and corrections; the rest is for the translator."""
+    brief = load_json(existing(raw, "brief"), "brief") if raw else {}
+    ok = (isinstance(brief, dict) and isinstance(brief.get("glossary", {}), dict) and isinstance(brief.get("corrections", {}), dict)
+          and isinstance(brief.get("keep", []), list)
+          and all(isinstance(v, str) or (isinstance(v, list) and all(isinstance(x, str) for x in v)) for v in brief.get("glossary", {}).values())
+          and all(isinstance(v, str) for v in [*brief.get("corrections", {}).values(), *brief.get("keep", [])]))
+    if not ok:
+        die('the brief needs "glossary": {term: translation or [translations]}, "keep": [terms], "corrections": {wrong: right}')
+    return brief
+
+
+def term(pattern: str) -> re.Pattern:
+    """A glossary term as a whole-word regex: `*` matches any word ending, a space any whitespace, case is ignored."""
+    words = [re.escape(w).replace(r"\*", r"\w*") for w in pattern.split()]
+    return re.compile(r"(?<!\w)" + r"\s+".join(words) + r"(?!\w)", re.I)
+
+
+def corrected(text: str, brief: dict) -> str:
+    for wrong, right in brief.get("corrections", {}).items():
+        text = re.sub(re.escape(wrong), lambda _: right, text, flags=re.I)
+    return text
+
+
+# -- split -----------------------------------------------------------------
+
+def cmd_split(a: argparse.Namespace) -> int:
+    if a.cues < 1: die("--cues must be >= 1")
+    source = existing(a.subtitles, "subtitle file").resolve()
+    cues, brief = read_cues(source), load_brief(a.brief)
+    texts, starts, titles = [corrected(c[2], brief) for c in cues], [c[0] for c in cues], {}
+    if a.outline:  # one passage per section: an outline.json, or the index.json that `media.py fuse` writes
+        doc = load_json(existing(a.outline, "outline"), "outline")
+        sections = doc.get("sections") if isinstance(doc, dict) else doc
+        try:
+            marks = [(0.0 if i == 0 else seconds(sec["start"]), str(sec.get("title") or "")) for i, sec in enumerate(sections)]
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            die(f"{a.outline} has no usable sections: {e!r}")
+        for start, title in marks:
+            titles.setdefault(bisect.bisect_left(starts, start), title)
+        firsts = sorted(i for i in titles if i < len(cues))
+    else:  # otherwise about --cues lines each, cut at a pause or the end of a sentence
+        firsts, count = [0], 0
+        for i in range(1, len(cues)):
+            count += 1
+            at_break = cues[i][0] - cues[i - 1][1] >= 1.0 or texts[i - 1].endswith((".", "?", "!", "…"))
+            if (count >= a.cues and at_break) or count >= a.cues * 1.5:
+                firsts.append(i)
+                count = 0
+    if not firsts or firsts[0] != 0:
+        firsts.insert(0, 0)
+
+    out = Path(a.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    for stale in out.iterdir():
+        if re.fullmatch(r"\d+\.txt", stale.name):
+            stale.unlink()
+    width, passages = max(2, len(str(len(firsts)))), []
+    for n, (lo, hi) in enumerate(zip(firsts, [*firsts[1:], len(cues)]), 1):
+        title = titles.get(lo, "")
+        head = f"# Passage {n} of {len(firsts)} · {clock(cues[lo][0])}–{clock(cues[hi - 1][1])}" + (f" · {title}" if title else "")
+        context = [f"~{i + 1}| {texts[i]}" for i in range(max(0, lo - 3), lo)]  # the lines before, for continuity only
+        name = f"{n:0{width}d}.txt"
+        (out / name).write_text("\n".join([head, *context, *(f"{i + 1}| {texts[i]}" for i in range(lo, hi))]) + "\n", encoding="utf-8")
+        passages.append({"id": n, "file": name, "first": lo + 1, "last": hi, "start_time": clock(cues[lo][0]), "end_time": clock(cues[hi - 1][1]), "title": title})
+        print(f"{name}  {clock(cues[lo][0])}-{clock(cues[hi - 1][1])}  cues {lo + 1}-{hi}  {title}".rstrip())
+    (out / "index.json").write_text(json.dumps({"subtitles": str(source), "cues": len(cues), "passages": passages}, indent=2, ensure_ascii=False) + "\n",
+                                    encoding="utf-8")
+    return 0
+
+
+# -- join ------------------------------------------------------------------
+
+def tighten(cues: list[tuple[float, float, str]], media: Path) -> list[tuple[float, float, str]]:
+    """Speech recognisers stretch a cue across the pause around it: start it when sound starts, end it soon after sound stops."""
+    if not shutil.which("ffmpeg"): die("ffmpeg required on PATH for --media")
+    res = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-vn", "-i", str(media), "-af", "silencedetect=noise=-35dB:d=1", "-f", "null", "-"],
+                         capture_output=True, text=True, errors="replace")
+    if res.returncode != 0:
+        die(f"ffmpeg could not read the audio of {media}: {res.stderr.strip()[-300:]}")
+    quiet = list(zip(map(float, re.findall(r"silence_start: (-?[0-9.]+)", res.stderr)), map(float, re.findall(r"silence_end: ([0-9.]+)", res.stderr))))
+    out = []
+    for start, end, text in cues:
+        for lo, hi in quiet:
+            if lo <= start + 0.05 < hi and hi < end - 0.5:
+                start = hi - 0.1  # the cue began in silence: wait for the voice
+            if start < lo < end - 0.5 <= hi:
+                end = lo + 0.5  # the cue lingered into silence: let it go
+        out.append((start, end, text))
+    return out
+
+
+def pieces(text: str) -> list[str]:
+    """Cut a text too long for one cue into the fewest parts of similar length, each at most two lines, breaking after punctuation where it can."""
+    words = text.split()
+    for n in range(max(1, -(-len(text) // CUE_CHARS)), len(words) + 1):
+        target, parts, cur = len(text) / n, [], ""
+        for word in words:
+            longer = f"{cur} {word}".strip()
+            closer = abs(len(cur) - target) <= abs(len(longer) - target)  # stopping here lands nearer the even share
+            if cur and len(parts) < n - 1 and len(longer) > 0.75 * target and (closer or cur[-1] in ".?!…;:,"):
+                parts.append(cur)
+                cur = word
+            else:
+                cur = longer
+        parts.append(cur)
+        if max(map(len, parts)) <= CUE_CHARS:
+            return parts
+    return words
+
+
+def wrap(text: str) -> str:
+    """Two balanced lines when one is too long."""
+    if len(text) <= LINE_CHARS or " " not in text:
+        return text
+    cut = min((i for i, ch in enumerate(text) if ch == " "), key=lambda i: (max(i, len(text) - i - 1) > LINE_CHARS, abs(len(text) - 2 * i)))
+    return text[:cut] + "\n" + text[cut + 1:]
+
+
+def cmd_join(a: argparse.Namespace) -> int:
+    if not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]+)*", a.lang): die("--lang must be a language code such as en, sr, or sr-Latn")
+    source = existing(a.subtitles, "subtitle file").resolve()
+    cues, brief, folder = read_cues(source), load_brief(a.brief), Path(a.dir)
+    timed = tighten(cues, existing(a.media, "media file")) if a.media else cues
+    files = sorted(p for p in folder.glob(f"*.{a.lang}.txt") if re.fullmatch(rf"\d+\.{re.escape(a.lang)}\.txt", p.name)) if folder.is_dir() else []
+    if not files:
+        die(f"no translated passages (NN.{a.lang}.txt) in {folder}")
+    done: dict[int, str] = {}
+    doubts, problems = set(), []
+    for path in files:
+        for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+            if not line.strip() or line.lstrip().startswith(("#", "~")):
+                continue
+            m = LINE_RE.fullmatch(line)
+            cid = int(m.group(1)) if m else 0
+            if not m:
+                problems.append(f"{path.name}:{n}: not a `<id>| <text>` line")
+            elif not 1 <= cid <= len(cues):
+                problems.append(f"{path.name}:{n}: there is no cue {cid}")
+            elif cid in done:
+                problems.append(f"{path.name}:{n}: cue {cid} is translated twice")
+            else:
+                text = " ".join(m.group(2).split())
+                if text.endswith(DOUBT):
+                    doubts.add(cid)
+                    text = text[: -len(DOUBT)].rstrip()
+                done[cid] = text
+    if missing := [i for i in range(1, len(cues) + 1) if i not in done]:
+        problems.append(f"{len(missing)} cues have no line, starting at {missing[0]} ({clock(cues[missing[0] - 1][0])})")
+    if problems:
+        die("the translation does not line up with the source:\n  " + "\n  ".join(problems[:40]))
+
+    notes: list[tuple[int, str, str]] = [(cid, "doubt", done[cid]) for cid in sorted(doubts)]
+    for cid, (_, _, raw) in enumerate(cues, 1):
+        src, text = corrected(raw, brief), done[cid]
+        near = " ".join(done.get(j, "") for j in (cid - 1, cid, cid + 1))  # words may move to a neighbouring cue
+        for src_term, wanted in brief.get("glossary", {}).items():
+            options = [wanted] if isinstance(wanted, str) else wanted
+            if term(src_term).search(src) and not any(term(t).search(near) for t in options):
+                notes.append((cid, "glossary", f"{src_term!r} should be {' or '.join(map(repr, options))}"))
+        for kept in brief.get("keep", []):
+            if kept.casefold() in src.casefold() and kept not in near:
+                notes.append((cid, "keep", f"{kept!r} must stay as written"))
+        if lost := [n for n in re.findall(r"\d+(?:[.,]\d+)?", src) if n.replace(",", ".") not in near.replace(",", ".")]:
+            notes.append((cid, "number", f"{', '.join(lost)} is missing"))
+        if text and len(src.split()) >= 3 and squash(text) == squash(src):
+            notes.append((cid, "untranslated", text))
+
+    entries = []
+    for cid, (start, end, _) in enumerate(timed, 1):
+        parts = pieces(done[cid])
+        total, shown, at = sum(len(p) for p in parts), 0, start
+        for part in parts:  # a long cue becomes several, each timed by its share of the text
+            shown += len(part)
+            stop = start + (end - start) * shown / total
+            entries.append((at, stop, wrap(part)))
+            at = stop
+        if total / max(end - start, 0.2) > a.cps:
+            notes.append((cid, "fast", f"{total / max(end - start, 0.2):.0f} characters per second: shorten"))
+    out = Path(a.out).resolve() if a.out else source.with_name(re.sub(r"\.[A-Za-z]{2,3}(-[A-Za-z0-9]+)*$", "", source.stem) + f".{a.lang}.srt")
+    if out == source:
+        die("--out must differ from the source subtitles")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("".join(f"{n}\n{stamp(s)} --> {stamp(e)}\n{text}\n\n" for n, (s, e, text) in enumerate(entries, 1)), encoding="utf-8")
+    print(out)
+    blank = sum(1 for text in done.values() if not text)
+    print(f"cues: {len(entries)} written from {len(cues)} ({blank} left blank), to review: {len(notes)}")
+    for cid, kind, detail in sorted(notes):
+        print(f"  {clock(cues[cid - 1][0])} #{cid} {kind}: {detail}")
+    return 0
+
+
+# -- translit --------------------------------------------------------------
+
+def to_latin(text: str) -> str:
+    out = []
+    for i, ch in enumerate(text):
+        lat = CYRILLIC.get(ch.lower())
+        if lat is None:
+            out.append(ch)
+        elif ch.islower():
+            out.append(lat)
+        else:  # Љ is "LJ" inside an upper-case word and "Lj" at the start of a capitalised one
+            shouting = text[i + 1: i + 2].isupper() or (not text[i + 1: i + 2].isalpha() and text[i - 1: i].isupper() and i > 0)
+            out.append(lat.upper() if shouting else lat.capitalize())
+    return "".join(out)
+
+
+def to_cyrillic(text: str) -> str:
+    out, i = [], 0
+    while i < len(text):
+        pair, one = text[i: i + 2], text[i]
+        if pair.lower() in LATIN:
+            out.append(LATIN[pair.lower()].upper() if pair[0].isupper() else LATIN[pair.lower()])
+            i += 2
+        else:
+            cyr = LATIN.get(one.lower())
+            out.append(one if cyr is None else cyr.upper() if one.isupper() else cyr)
+            i += 1
+    return "".join(out)
+
+
+# -- script, speak ---------------------------------------------------------
+
+def write_srt(path: Path, cues: list[tuple[float, float, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{n}\n{stamp(s)} --> {stamp(e)}\n{text}\n\n" for n, (s, e, text) in enumerate(cues, 1)), encoding="utf-8")
+
+
+def cmd_script(a: argparse.Namespace) -> int:
+    source, out = existing(a.subtitles, "subtitle file").resolve(), Path(a.out).resolve()
+    if out == source:
+        die("--out must differ from the source subtitles")
+    lines: list[tuple[float, float, str]] = []
+    for start, end, text in read_cues(source):  # a sentence cut across cues is spoken as one breath
+        if lines and not lines[-1][2].endswith(SENTENCE_END) and start - lines[-1][1] < 0.8 and len(lines[-1][2]) + len(text) < a.max_chars:
+            lines[-1] = (lines[-1][0], end, f"{lines[-1][2]} {text}")
+        else:
+            lines.append((start, end, text))
+    write_srt(out, lines)
+    print(out)
+    print(f"lines to speak: {len(lines)}", file=sys.stderr)
+    return 0
+
+
+def cmd_speak(a: argparse.Namespace) -> int:
+    if "{out}" not in a.tts: die("--tts must contain {out}, the WAV file your command writes")
+    if not 1.0 <= a.max_speed <= 2.0: die("--max-speed must be between 1 and 2")
+    if not 0 <= a.duck <= 40: die("--duck must be between 0 and 40 dB")
+    if not shutil.which("ffmpeg"): die("ffmpeg required on PATH")
+    cues, argv = read_cues(existing(a.script, "voice script")), shlex.split(a.tts)
+    media, out = (existing(a.media, "media file") if a.media else None), Path(a.out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    def render(src: Path, dest: Path, speed: float) -> float:
+        tempo = ["-af", f"atempo={speed:.3f}"] if speed > 1.01 else []
+        res = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), *tempo, "-ar", str(RATE), "-ac", "1", "-c:a", "pcm_s16le", str(dest)],
+                             capture_output=True, text=True, errors="replace")
+        if res.returncode != 0:
+            die(f"ffmpeg could not read the TTS output: {res.stderr.strip()[-300:]}")
+        with wave.open(str(dest), "rb") as w:
+            return w.getnframes() / RATE
+
+    late, fast, spoken, cursor = [], 0, 0, 0.0
+    with tempfile.TemporaryDirectory(prefix="subs-speak-") as tmp:
+        track = Path(tmp) / "voice.wav"
+        with wave.open(str(track), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
+            written = 0
+            for i, (start, _, text) in enumerate(cues):
+                if not any(ch.isalnum() for ch in text):
+                    continue
+                raw, seg = Path(tmp) / f"{i}.tts.wav", Path(tmp) / f"{i}.wav"
+                cmd = [tok.replace("{out}", str(raw)).replace("{text}", text) for tok in argv]
+                try:
+                    res = subprocess.run(cmd, input=None if "{text}" in a.tts else text + "\n", capture_output=True, text=True, errors="replace", timeout=a.timeout)
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    die(f"the TTS command failed on line {i + 1}: {e}")
+                if res.returncode != 0 or not raw.is_file() or raw.stat().st_size == 0:
+                    die(f"the TTS command failed on line {i + 1} ({clock(start)}): {(res.stderr or res.stdout).strip()[-300:] or 'no WAV written'}")
+                # Start just after the speaker does, never on top of the previous line; hurry only as much as needed to clear the next one.
+                at = max(start + a.delay, cursor + 0.15 if cursor else 0.0)
+                due = cues[i + 1][0] + a.delay if i + 1 < len(cues) else None
+                length = render(raw, seg, 1.0)
+                if due is not None and at + length > due:
+                    length = render(raw, seg, min(a.max_speed, length / max(due - at, 0.3)))
+                    fast += 1
+                with wave.open(str(seg), "rb") as r:
+                    frames = r.readframes(r.getnframes())
+                gap = round(at * RATE) - written
+                while gap > 0:  # silence up to this line, in bounded blocks
+                    w.writeframes(b"\0\0" * min(gap, RATE * 10))
+                    gap -= min(gap, RATE * 10)
+                w.writeframes(frames)
+                written, cursor, spoken = round(at * RATE) + len(frames) // 2, at + length, spoken + 1
+                if due is not None and cursor - due > 1.0:
+                    late.append(f"  {clock(start)} line {i + 1} runs {cursor - due:.1f} s into the next: shorten it")
+        if media is None:
+            shutil.copyfile(track, out)
+        else:
+            res = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(media), "-i", str(track), "-filter_complex", MIX.format(wet=1 - 10 ** (-a.duck / 20)), "-map", "[mix]", str(out)],
+                                 capture_output=True, text=True, errors="replace")
+            if res.returncode != 0 or not out.is_file():
+                die(f"ffmpeg could not mix the voice over {media.name}: {res.stderr.strip()[-300:]}")
+    print(out)
+    print(f"lines spoken: {spoken}, hurried: {fast}, too long: {len(late)}" + ("" if media else " (voice only: pass --media to mix it over the original)"))
+    print("\n".join(late), end="\n" if late else "")
+    return 0
+
+
+def cmd_translit(a: argparse.Namespace) -> int:
+    src, out = existing(a.file, "file"), Path(a.out).resolve()
+    if out == src.resolve():
+        die("--out must differ from the input")
+    try:
+        text = src.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError) as e:
+        die(f"cannot read {src}: {e}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(to_latin(text) if a.to == "latin" else to_cyrillic(text), encoding="utf-8")
+    print(out)
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="subs.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{split,join,translit,script,speak}")
+
+    s = sub.add_parser("split", help="write numbered passages (NN.txt) and index.json")
+    s.add_argument("subtitles", help="source SRT or VTT")
+    s.add_argument("--out", required=True, help="working directory for the passages")
+    s.add_argument("--outline", help="outline.json, or the index.json from `media.py fuse`: one passage per section")
+    s.add_argument("--cues", type=int, default=60, help="lines per passage without an outline (default: 60)")
+    s.add_argument("--brief", help="brief.json: its corrections are applied to the source lines")
+    s.set_defaults(func=cmd_split)
+
+    s = sub.add_parser("join", help="build <name>.<lang>.srt from NN.<lang>.txt and list what to review")
+    s.add_argument("subtitles", help="the same source SRT or VTT given to split")
+    s.add_argument("--from", dest="dir", required=True, help="directory holding the translated passages")
+    s.add_argument("--lang", required=True, help="target language code: names the passages and the output")
+    s.add_argument("--brief", help="brief.json: glossary and keep list are checked")
+    s.add_argument("--out", help="output path (default: beside the source, <name>.<lang>.srt)")
+    s.add_argument("--media", help="the recording: cues that start or end in silence are snapped to the speech")
+    s.add_argument("--cps", type=float, default=20.0, help="reading speed above which a cue is reported (default: 20 characters/s)")
+    s.set_defaults(func=cmd_join)
+
+    s = sub.add_parser("translit", help="rewrite Serbian text in the other script")
+    s.add_argument("file", help="any text file, such as an SRT")
+    s.add_argument("--to", choices=("latin", "cyrillic"), required=True, help="Latin is exact; Cyrillic reads lj, nj, dž as single letters")
+    s.add_argument("--out", required=True)
+    s.set_defaults(func=cmd_translit)
+
+    s = sub.add_parser("script", help="write a voice script: cues merged into whole sentences")
+    s.add_argument("subtitles", help="translated SRT or VTT")
+    s.add_argument("--out", required=True, help="voice script (SRT): edit its text for the ear, keep its times")
+    s.add_argument("--max-chars", type=int, default=300, help="longest line to speak in one breath (default: 300 characters)")
+    s.set_defaults(func=cmd_script)
+
+    s = sub.add_parser("speak", help="synthesise a voice script and mix it over the original audio")
+    s.add_argument("script", help="voice script from `script` (any SRT or VTT works)")
+    s.add_argument("--tts", required=True, help='TTS command, e.g. "piper -m voice.onnx -f {out}"; add {text} if it takes the text as an argument')
+    s.add_argument("--out", required=True, help="audio to write: .m4a or .mka mixed with --media, or .wav for the voice alone")
+    s.add_argument("--media", help="recording whose audio plays underneath, lowered while the voice speaks")
+    s.add_argument("--duck", type=float, default=12.0, help="dB the original drops while the voice speaks (default: 12)")
+    s.add_argument("--delay", type=float, default=0.3, help="seconds the voice starts after the speaker, so the original is heard first (default: 0.3)")
+    s.add_argument("--max-speed", type=float, default=1.2, help="most a line may be sped up to finish before the next (default: 1.2)")
+    s.add_argument("--timeout", type=float, default=120.0, help="seconds allowed per line of TTS (default: 120)")
+    s.set_defaults(func=cmd_speak)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

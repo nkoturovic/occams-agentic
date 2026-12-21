@@ -139,4 +139,5 @@ Findings are `MUST-FIX`, `SHOULD-FIX`, or `NIT`. Fix and re-review until the ver
 - **Portable copy** — if the user wants one playable file, run this before deleting `$WORK`: `python3 "$SKILL/scripts/media.py" mux "$MEDIA" --subtitles "$SRT" --chapters "$WORK/sections/index.json" --out "$OUT/recording.mkv"`. It copies the recording without re-encoding, embedding the subtitles and one chapter per section.
 - **Companion slides or PDF** — mine them for the Whisper prompt and prefer them to frames for static slide text (`pdftoppm -jpeg -r 150 slides.pdf "$WORK/page"` renders the pages); frames still show annotations, demos, and order.
 - **Multi-part recording** — run steps 1–4 per part with `WORK="$OUT/.work/partN"`, then write one note with a heading per part; timestamps restart in each part.
+- **A URL instead of a file** — download it first (`yt-dlp --write-subs <url>` also fetches its captions) and link times to the URL.
 - **Resuming** — keep what `$WORK` already holds and continue from the first gate that fails.

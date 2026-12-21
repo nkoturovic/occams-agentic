@@ -11,7 +11,7 @@ for f in "$REPO_ROOT"/skills/*/scripts/transcribe; do bash -n "$f"; done
 exec python3 -B - "$REPO_ROOT" <<'PY'
 from __future__ import annotations
 
-import hashlib, http.server, importlib.util, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, threading, time
+import hashlib, http.server, importlib.util, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, textwrap, threading, time
 from pathlib import Path
 
 REPO = Path(sys.argv[1]).resolve()
@@ -632,8 +632,10 @@ def test_wiki_lint() -> None:
 SKILLS = REPO / "skills"
 MEDIA_PY = SKILLS / "video-analysis/scripts/media.py"
 TRANSCRIBE = SKILLS / "audio-analysis/scripts/transcribe"
-MEDIA_SKILLS = ("audio-analysis", "video-analysis", "take-notes")
+SUBS_PY = SKILLS / "translate-media/scripts/subs.py"
+MEDIA_SKILLS = ("audio-analysis", "video-analysis", "take-notes", "translate-media")
 MP = [sys.executable, "-B", str(MEDIA_PY)]
+SP = [sys.executable, "-B", str(SUBS_PY)]
 
 
 def score_lines(duration: float, cuts: dict[float, float] | None = None, base: float = 0.0) -> str:
@@ -882,7 +884,7 @@ def test_media_clip() -> None:
         (d / "real/tiny.srt").write_text("1\n00:00:01,000 --> 00:00:03,000\nhello there\n")
         (d / "real/index.json").write_text(json.dumps({"sections": [{"title": "One", "start": 0, "end": 4}, {"title": "Two = 2; #2", "start": 4, "end": 12}]}))
         for ext, codec in (("mkv", "subrip"), ("mp4", "mov_text")):
-            r = run(MP + ["mux", str(tiny), "--subtitles", str(d / "real/tiny.srt"), "--language", "en", "--chapters", str(d / "real/index.json"),
+            r = run(MP + ["mux", str(tiny), "--subtitles", f"en={d / 'real/tiny.srt'}", "--chapters", str(d / "real/index.json"),
                           "--out", str(d / f"real/packed.{ext}")])
             assert r.returncode == 0, r.stderr
             info = json.loads(run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_disposition=default:chapter_tags=title",
@@ -905,11 +907,11 @@ printf muxed > "${{@: -1}}"
     vid.write_bytes(b"0"); srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n")
     idx.write_text(json.dumps({"sections": [{"title": "Intro = start; #1 \\ a\nb", "start": 0, "end": 67.5}, {"title": "Proof", "start": 67.5, "end": 180}]}))
     mux = lambda *a: run(MP + ["mux", str(vid), *a], env=with_bin(b))
-    r = mux("--subtitles", str(srt), "--language", "en", "--chapters", str(idx), "--out", str(d / "out dir/lec.mkv"))
-    assert r.returncode == 0 and r.stdout.strip() == str(d / "out dir/lec.mkv") and "subtitles: embedded, chapters: 2" in r.stderr, r.stderr
+    r = mux("--subtitles", f"en={srt}", "--chapters", str(idx), "--out", str(d / "out dir/lec.mkv"))
+    assert r.returncode == 0 and r.stdout.strip() == str(d / "out dir/lec.mkv") and "subtitle tracks: 1, extra audio tracks: 0, chapters: 2" in r.stderr, r.stderr
     log = (d / "ffmpeg.log").read_text()
     assert f"-i {vid} -i {srt} -f ffmetadata -i " in log  # streams are copied; only the subtitle track is converted to the container's text codec
-    assert "-map 0:v? -map 0:a? -c copy -map 1:0 -c:s srt -disposition:s:0 default -metadata:s:s:0 language=en -map_chapters 2 " in log
+    assert "-map 0:v? -map 0:a? -c copy -map 1:0 -metadata:s:s:0 language=en -c:s srt -disposition:s:0 default -map_chapters 2 " in log
     assert (d / "chapters.captured").read_text() == (";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=67500\ntitle=Intro \\= start\\; \\#1 \\\\ a\\\nb\n"
                                                      "[CHAPTER]\nTIMEBASE=1/1000\nSTART=67500\nEND=180000\ntitle=Proof\n")
     (d / "ffmpeg.log").unlink()
@@ -917,15 +919,23 @@ printf muxed > "${{@: -1}}"
     sub_only, chap_only = (d / "ffmpeg.log").read_text().splitlines()
     assert "-c:s mov_text -disposition:s:0 default" in sub_only and "language=" not in sub_only and "-map_chapters" not in sub_only
     assert "-map_chapters 1 " in chap_only and "-c:s" not in chap_only and "-map 1:0" not in chap_only
+    # Like a film: several subtitle languages and an extra audio track, tagged by prefix or by file name; the original audio stays the default
+    sr, dub = d / "lec.sr.srt", d / "lec.sr.m4a"
+    sr.write_text(srt.read_text()); dub.write_bytes(b"0"); (d / "ffmpeg.log").unlink()
+    assert mux("--audio", str(dub), "--subtitles", f"en={srt}", "--subtitles", str(sr), "--out", str(d / "multi.mkv")).returncode == 0
+    multi = (d / "ffmpeg.log").read_text()
+    assert f"-i {vid} -i {dub} -i {srt} -i {sr} " in multi
+    assert ("-map 0:v? -map 0:a? -map 1:a:0 -disposition:a:1 0 -metadata:s:a:1 language=sr -c copy -map 2:0 -metadata:s:s:0 language=en "
+            "-map 3:0 -metadata:s:s:1 language=sr -c:s srt -disposition:s:0 default ") in multi
     r = mux("--subtitles", str(srt), "--out", str(d / "refuse.mp4"))
     assert r.returncode != 0 and "mock mux err" in r.stderr and "an .mkv output holds any codec" in r.stderr and not (d / "refuse.mp4").exists()
     (d / "outline.json").write_text('{"sections": [{"title": "A", "start": "00:00"}]}')
-    for args, tok in (([], "--subtitles, --chapters, or both"), (["--subtitles", str(srt), "--out", str(d / "x.avi")], "must be a new .mkv"),
+    for args, tok in (([], "--subtitles, --audio, --chapters"), (["--subtitles", str(srt), "--out", str(d / "x.avi")], "must be a new .mkv"),
                       (["--subtitles", str(srt), "--out", str(vid)], "must be a new .mkv"), (["--subtitles", str(d / "no.srt"), "--out", str(d / "x.mkv")], "subtitles file not found"),
                       (["--chapters", str(d / "outline.json"), "--out", str(d / "x.mkv")], "not an index.json written by fuse")):
         r = mux(*args, *([] if "--out" in args else ["--out", str(d / "x.mkv")]))
         assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
-    ok("media.py mux: stream copy, default subtitle track per container, escaped chapters from the fuse index, clean failures")
+    ok("media.py mux: stream copy, subtitle and audio tracks per language, escaped chapters from the fuse index, clean failures")
 
 
 def test_media_fuse() -> None:
@@ -1326,8 +1336,150 @@ class WhisperModel:
     ok("transcribe: paths-only stdout, whisper.cpp indent fix, missing/empty output, WHISPER_MODEL_DIR, faster_whisper, --denoise, no implicit nix, vulkan ICD, signal cleanup")
 
 
+def test_subs() -> None:
+    for sub in ([], ["split"], ["join"], ["translit"], ["script"], ["speak"]):
+        assert run(SP + sub + ["--help"]).returncode == 0
+    d = TMP / "subs"; w = d / "w"; w.mkdir(parents=True)
+    src, brief = d / "lec.sr.srt", d / "brief.json"
+    src.write_text("1\n00:00:01,000 --> 00:00:04,000\nDobar dan, danas radimo <i>numeričko diferenciranje</i>.\n\n"
+                   "2\n00:00:04,200 --> 00:00:09,000\nKrećemo od Tejlorovog rada i izvodimo razliku u napred,\n\n"
+                   "3\n00:00:09,000 --> 00:00:12,500\nčija je greška reda h, to jest red tačnosti je 1.\n\n"
+                   "4\n00:00:14,000 --> 00:00:19,000\nU Octave-u to pišemo kao polfit_eval, pa ćemo videti.\n\n"
+                   "5\n00:00:19,500 --> 00:00:31,000\nRekla sam vam prošli put da centralna razlika daje red veličine manju grešku, "
+                   "zato što se članovi sa h na kvadrat potiru kada oduzmemo dva Tejlorova razvoja.\n", encoding="utf-8")
+    brief.write_text(json.dumps({"source": "sr", "target": "en", "speakers": [{"name": "Lecturer", "gender": "female"}],
+                                 "glossary": {"razlik* u napred": "forward difference", "red* tačnosti": ["order of accuracy", "accuracy order"], "Tejlorov* red*": "Taylor series"},
+                                 "keep": ["polfit_eval", "Octave"], "corrections": {"Tejlorovog rada": "Tejlorovog reda"}}), encoding="utf-8")
+    split = lambda *a: run(SP + ["split", str(src), *a])
+    join = lambda *a, **k: run(SP + ["join", str(src), "--from", str(w), *a], **k)
+
+    # split: passages cut at a pause, markup stripped, the brief's corrections applied, context lines from the passage before
+    (w / "07.txt").write_text("stale"); (w / "09.de.txt").write_text("someone's translation")
+    r = split("--out", str(w), "--cues", "3", "--brief", str(brief))
+    assert r.returncode == 0 and r.stdout.splitlines() == ["01.txt  00:01-00:12  cues 1-3", "02.txt  00:14-00:31  cues 4-5"], r.stdout + r.stderr
+    p1, p2 = ((w / n).read_text(encoding="utf-8").splitlines() for n in ("01.txt", "02.txt"))
+    assert p1[:3] == ["# Passage 1 of 2 · 00:01–00:12", "1| Dobar dan, danas radimo numeričko diferenciranje.", "2| Krećemo od Tejlorovog reda i izvodimo razliku u napred,"]
+    assert [ln[:3] for ln in p2[1:5]] == ["~1|", "~2|", "~3|", "4| "] and len(p2) == 6
+    index = json.loads((w / "index.json").read_text())
+    assert index["cues"] == 5 and [(p["file"], p["first"], p["last"]) for p in index["passages"]] == [("01.txt", 1, 3), ("02.txt", 4, 5)]
+    assert not (w / "07.txt").exists() and (w / "09.de.txt").exists()
+    (d / "outline.json").write_text(json.dumps({"sections": [{"title": "Uvod"}, {"title": "Centralna razlika", "start": "00:19"}, {"title": "Past the end", "start": 540}]}))
+    r = split("--out", str(d / "by-section"), "--outline", str(d / "outline.json"))
+    assert r.stdout.splitlines() == ["01.txt  00:01-00:19  cues 1-4  Uvod", "02.txt  00:19-00:31  cues 5-5  Centralna razlika"], r.stdout + r.stderr
+
+    # join: source timings kept, a word may sit in the neighbouring cue, a long line becomes timed two-line cues, [?] is collected
+    (w / "01.en.txt").write_text("# a header is ignored\n1| Good afternoon. Today we cover numerical differentiation.\n2| We start from the Taylor series and derive the\n"
+                                 "3| forward difference; its error is of order h: order of accuracy 1.\n")
+    (w / "02.en.txt").write_text("~3| context is ignored\n4| In Octave we write this as polfit_eval, and we will see.\n"
+                                 "5| I told you last time that the central difference gives an error an order of magnitude smaller, "
+                                 "because the terms with h squared cancel when we subtract the two Taylor expansions. [?]\n")
+    r = join("--lang", "en", "--brief", str(brief))
+    out = d / "lec.en.srt"
+    assert r.returncode == 0 and r.stdout.splitlines()[:2] == [str(out), "cues: 7 written from 5 (0 left blank), to review: 1"], r.stdout + r.stderr
+    assert r.stdout.splitlines()[2].startswith("  00:19 #5 doubt: I told you last time")
+    srt = out.read_text(encoding="utf-8")
+    assert srt.startswith("1\n00:00:01,000 --> 00:00:04,000\nGood afternoon. Today we cover\nnumerical differentiation.\n\n2\n00:00:04,200 --> 00:00:09,000\n")
+    times = re.findall(r"(\S+) --> (\S+)", srt)
+    assert times[3] == ("00:00:14,000", "00:00:19,000") and times[4][0] == "00:00:19,500" and times[6][1] == "00:00:31,000"
+    assert times[4][1] == times[5][0] and times[5][1] == times[6][0] and "[?]" not in srt and all(len(ln) <= 42 for ln in srt.splitlines())
+
+    # join reports: glossary (wildcards, alternatives), kept strings, numbers, untranslated lines, reading speed, blanks
+    (w / "01.en.txt").write_text("1| Dobar dan, danas radimo numeričko diferenciranje.\n2| We start from the Taylor row and derive the difference forward,\n"
+                                 "3| whose error is of order h, so the accuracy order is one.\n")
+    (w / "02.en.txt").write_text("4|\n5| " + "word " * 80 + "\n")
+    r = join("--lang", "en", "--brief", str(brief), "--out", str(d / "bad.srt"))
+    assert r.returncode == 0 and "(1 left blank)" in r.stdout and "\n4\n" not in (d / "bad.srt").read_text().split("-->")[4], r.stdout
+    for tok in ("#1 untranslated:", "#2 glossary: 'razlik* u napred' should be 'forward difference'", "#2 glossary: 'Tejlorov* red*' should be 'Taylor series'",
+                "#3 number: 1 is missing", "#4 keep: 'polfit_eval' must stay as written", "#4 keep: 'Octave' must stay as written", "#5 fast: 34 characters per second"):
+        assert tok in r.stdout, (tok, r.stdout)
+    assert "red* tačnosti" not in r.stdout  # the alternative rendering was accepted
+
+    # join refuses a translation that does not line up, and writes nothing
+    (w / "03.en.txt").write_text("1| again\n9| nowhere\nnot a line\n")
+    r = join("--lang", "en", "--out", str(d / "never.srt"))
+    assert r.returncode != 0 and not (d / "never.srt").exists() and "Traceback" not in r.stderr
+    assert all(tok in r.stderr for tok in ("cue 1 is translated twice", "there is no cue 9", "not a `<id>| <text>` line")), r.stderr
+    (w / "03.en.txt").unlink(); (w / "02.en.txt").write_text("4| only four\n")
+    assert "1 cues have no line, starting at 5 (00:19)" in join("--lang", "en").stderr
+    (w / "02.en.txt").write_text("4| four\n5| five\n")
+    (d / "bad-brief.json").write_text('{"glossary": ["not", "a", "map"]}')
+    for args, tok in ((["--lang", "english!"], "--lang must be"), (["--lang", "fr"], "no translated passages"), (["--lang", "en", "--out", str(src)], "must differ"),
+                      (["--lang", "en", "--brief", str(d / "bad-brief.json")], "the brief needs"), (["--lang", "en", "--media", str(d / "none.mp4")], "media file not found")):
+        r = join(*args)
+        assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
+
+    # join --media: cues that start or end inside a silence are moved onto the speech
+    b = d / "bin"
+    write_exec(b / "ffmpeg", '#!/usr/bin/env bash\nfor t in "silence_start: 2.0" "silence_end: 9.0 | silence_duration: 7.0" "silence_start: 12.0" "silence_end: 20.0 | silence_duration: 8.0"; do '
+               'echo "[silencedetect @ 0x1] $t" >&2; done\n')
+    gap, gw = d / "gap.vtt", d / "gw"; gw.mkdir()
+    gap.write_text("WEBVTT\n\n00:00.000 --> 00:03.000\nPrva.\n\n00:03.000 --> 00:16.000\nDruga posle pauze.\n"); (gw / "01.en.txt").write_text("1| First.\n2| Second, after the pause.\n")
+    r = run(SP + ["join", str(gap), "--from", str(gw), "--lang", "en", "--media", str(src)], env=with_bin(b))
+    assert r.returncode == 0 and re.findall(r"(\S+) --> (\S+)", (d / "gap.en.srt").read_text()) == [("00:00:00,000", "00:00:02,500"), ("00:00:08,900", "00:00:12,500")], r.stdout + r.stderr
+
+    # translit: Serbian Cyrillic <-> Latin, digraphs and capitals included, digits and timestamps untouched
+    cyr = "Љубав и њен џеп. ЉУБАВ, Њујорк, ЗЕМЉА; Ђорђе жури.\n00:00:01,000 --> 00:00:02,000\n"
+    (d / "cyr.srt").write_text(cyr, encoding="utf-8")
+    assert run(SP + ["translit", str(d / "cyr.srt"), "--to", "latin", "--out", str(d / "lat.srt")]).returncode == 0
+    assert (d / "lat.srt").read_text(encoding="utf-8") == "Ljubav i njen džep. LJUBAV, Njujork, ZEMLJA; Đorđe žuri.\n00:00:01,000 --> 00:00:02,000\n"
+    assert run(SP + ["translit", str(d / "lat.srt"), "--to", "cyrillic", "--out", str(d / "back.srt")]).returncode == 0 and (d / "back.srt").read_text(encoding="utf-8") == cyr
+    assert "must differ" in run(SP + ["translit", str(d / "lat.srt"), "--to", "latin", "--out", str(d / "lat.srt")]).stderr
+
+    # script: a sentence cut across cues becomes one line to speak; a sentence end, a pause, or --max-chars ends it
+    sc = d / "sc.srt"
+    sc.write_text("1\n00:00:00,000 --> 00:00:02,000\nThis sentence is cut\n\n2\n00:00:02,000 --> 00:00:04,000\nacross two cues.\n\n"
+                  "3\n00:00:04,100 --> 00:00:06,000\nA new one\n\n4\n00:00:08,000 --> 00:00:09,000\nafter a pause.\n")
+    assert run(SP + ["script", str(sc), "--out", str(d / "voice.srt")]).returncode == 0
+    assert (d / "voice.srt").read_text() == ("1\n00:00:00,000 --> 00:00:04,000\nThis sentence is cut across two cues.\n\n2\n00:00:04,100 --> 00:00:06,000\nA new one\n\n"
+                                             "3\n00:00:08,000 --> 00:00:09,000\nafter a pause.\n\n")
+    assert run(SP + ["script", str(sc), "--out", str(d / "voice2.srt"), "--max-chars", "10"]).returncode == 0 and (d / "voice2.srt").read_text().count("-->") == 4
+    for args, tok in ((["speak", str(sc), "--tts", "say", "--out", str(d / "x.wav")], "--tts must contain {out}"),
+                      (["speak", str(sc), "--tts", "say {out}", "--duck", "99", "--out", str(d / "x.wav")], "--duck"),
+                      (["script", str(sc), "--out", str(sc)], "must differ")):
+        r = run(SP + args)
+        assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
+
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):  # speak, with a stand-in TTS engine that takes 0.05 s per character
+        tts = d / "tts.py"; tts.write_text(MOCK_TTS)
+        engine = f"{sys.executable} -B {tts} {{out}}"
+        vs = d / "v.srt"
+        vs.write_text("1\n00:00:01,000 --> 00:00:03,000\n" + "a" * 20 + "\n\n2\n00:00:04,000 --> 00:00:05,000\n" + "b" * 70 + "\n\n"
+                      "3\n00:00:05,500 --> 00:00:06,000\n" + "c" * 60 + "\n\n4\n00:00:12,000 --> 00:00:13,000\n...\n\n5\n00:00:20,000 --> 00:00:21,000\ndddd\n")
+        r = run(SP + ["speak", str(vs), "--tts", engine, "--out", str(d / "voice.wav")], timeout=120)
+        assert r.returncode == 0, r.stderr
+        # line 2 is hurried by the 1.2x cap and still overruns; line 3 waits for it; the punctuation-only line is not spoken
+        assert r.stdout.splitlines()[1:] == ["lines spoken: 4, hurried: 1, too long: 1 (voice only: pass --media to mix it over the original)",
+                                             "  00:04 line 2 runs 1.4 s into the next: shorten it"], r.stdout
+        import wave
+        with wave.open(str(d / "voice.wav"), "rb") as wv:
+            assert (wv.getframerate(), wv.getnchannels(), wv.getsampwidth()) == (24000, 1, 2)
+            pcm = wv.readframes(wv.getnframes())
+        loud = lambda sec: any(pcm[int(sec * 24000) * 2: int(sec * 24000) * 2 + 480])
+        assert abs(len(pcm) / 48000 - 20.5) < 0.05  # the last line starts 0.3 s after its cue and lasts 0.2 s
+        assert not loud(1.25) and loud(1.35) and loud(2.25) and not loud(2.4) and not loud(4.25) and loud(4.35)  # 0.3 s after each cue
+        assert loud(7.1) and not loud(7.3) and loud(7.45) and loud(10.3) and not loud(10.5) and not loud(15.0) and loud(20.4)  # line 3 follows line 2 after a short gap
+        assert run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=300:d=22", str(d / "bed.wav")]).returncode == 0
+        r = run(SP + ["speak", str(vs), "--tts", engine, "--media", str(d / "bed.wav"), "--out", str(d / "mix.m4a")], timeout=120)
+        assert r.returncode == 0 and r.stdout.splitlines()[1] == "lines spoken: 4, hurried: 1, too long: 1", r.stdout + r.stderr
+        assert abs(float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(d / "mix.m4a")]).stdout) - 22.0) < 0.3
+        (d / "fail.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nFAIL here\n")
+        r = run(SP + ["speak", str(d / "fail.srt"), "--tts", engine, "--out", str(d / "f.wav")])
+        assert r.returncode != 0 and "the TTS command failed on line 1 (00:01)" in r.stderr and "engine down" in r.stderr and "Traceback" not in r.stderr
+    ok("subs.py: passages with context, join on source timings (silence snap, split, wrap, glossary/keep/number/speed checks), translit, voice script and speak")
+
+
+MOCK_TTS = """import math, struct, sys, wave
+text = sys.stdin.read().strip()
+if "FAIL" in text: sys.exit("engine down")
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+    w.writeframes(b"".join(struct.pack("<h", int(9000 * math.sin(i / 8))) for i in range(int(16000 * 0.05 * len(text)))))
+"""
+
+
 def skill_blocks(name: str, lang: str = "bash") -> list[str]:
-    return re.findall(rf"^```{lang}\n(.*?)^```", (SKILLS / name / "SKILL.md").read_text(encoding="utf-8"), re.S | re.M)
+    text = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
+    return [textwrap.dedent(body) for _, body in re.findall(rf"^( *)```{lang}\n(.*?)^\1```", text, re.S | re.M)]
 
 
 def test_standalone_skills() -> None:
@@ -1356,7 +1508,7 @@ def test_standalone_skills() -> None:
 
     def documented(name: str) -> list[str]:
         """Inline code spans that invoke a bundled script (fenced blocks are executed separately)."""
-        prose = re.sub(r"^```.*?^```", "", (SKILLS / name / "SKILL.md").read_text(encoding="utf-8"), flags=re.S | re.M)
+        prose = re.sub(r"^ *```.*?^ *```", "", (SKILLS / name / "SKILL.md").read_text(encoding="utf-8"), flags=re.S | re.M)
         return [c for c in re.findall(r"`([^`\n]+)`", prose) if "$SKILL/scripts/" in c]
 
     def script(lines: list[str], env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -1409,9 +1561,45 @@ def test_standalone_skills() -> None:
     assert sum(len(sp["lines"]) for sp in sec["timeline"]) == 2
     assert json.loads((out / ".work/sections/index.json").read_text())["title"] == "Fourier Series"
 
+    # translate-media: source, brief (the example printed in the skill), split, join, one multi-language file, and the voice-over
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        rb = root / "realbin"; rb.mkdir()
+        for tool in ("bash", "env", "dirname", "basename", "mkdir", "mktemp", "rm", "mv", "cat", "uname", "cp", "sed", "ffmpeg", "ffprobe"):
+            os.symlink(shutil.which(tool), rb / tool)  # type: ignore[arg-type]
+        os.symlink(sys.executable, rb / "python3")
+        (root / "tts.py").write_text(MOCK_TTS)
+        write_exec(rb / "piper", f'#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == "-f" ]] && out="$2"; shift; done\nexec python3 -B "{root / "tts.py"}" "$out"\n')
+        stub2 = root / "pystub-short"; stub2.mkdir()
+        (stub2 / "faster_whisper.py").write_text(
+            "from types import SimpleNamespace as NS\n"
+            "class WhisperModel:\n"
+            "    def __init__(self, *a, **k): pass\n"
+            "    def transcribe(self, audio, **k):\n"
+            "        return iter([NS(start=0.5, end=3.0, text='Dobar dan svima.'), NS(start=3.2, end=6.0, text='Danas radimo izvode.')]), NS(language='sr')\n")
+        skill, cwd, env = sandbox("translate-media")
+        env.update(PATH=str(rb), PYTHONPATH=str(stub2))
+        rec = root / "films" / "recording.mp4"; rec.parent.mkdir()
+        mk = run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=white:s=160x120:d=8:r=5", "-f", "lavfi", "-i", "sine=f=300:d=8",
+                  "-c:v", "mpeg4", "-c:a", "aac", str(rec)])
+        assert mk.returncode == 0, mk.stderr
+        blocks = [blk.replace("/abs/path/recording.mp4", str(rec)) for blk in skill_blocks("translate-media")]
+        steps = ("MEDIA=", "scripts/transcribe", 'subs.py" split', 'subs.py" join', 'subs.py" script', 'media.py" mux')
+        assert [next(i for i, tok in enumerate(steps) if tok in blk) for blk in blocks] == [0, 1, 2, 3, 5, 4]  # ..., one file, then the voice-over
+        example = skill_blocks("translate-media", "json")
+        assert len(example) == 1
+        (root / "brief-example.json").write_text(example[0])
+        translate = 'for f in "$WORK"/[0-9]*.txt; do sed -E "s/^([0-9]+)\\\\| .*/\\\\1| Translated line number \\\\1./" "$f" > "${f%.txt}.$TO.txt"; done'
+        inline = documented("translate-media")
+        assert sorted(next(sub for sub in ("probe", "translit") if f" {sub} " in c) for c in inline) == ["probe", "translit"]
+        script([blocks[0], 'mkdir -p "$WORK"', f'cp "{root / "brief-example.json"}" "$WORK/brief.json"', blocks[1], blocks[2], translate, *blocks[3:], *inline], env, cwd)
+        assert (rec.parent / "recording.en.srt").read_text().count("Translated line number") == 2 and (rec.parent / "recording.en.m4a").stat().st_size > 0
+        streams = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:stream_tags=language", "-of", "csv=p=0",
+                       str(rec.parent / "recording-translation/recording.mkv")]).stdout.split()
+        assert streams == ["video", "audio", "audio,en", "subtitle,en"], streams
+
     # Nothing reached outside the sandbox: HOME stayed empty (no ~/.agents, no caches) and no bytecode appeared in the copies
     assert list(home.iterdir()) == [] and not list(root.rglob("__pycache__")) and not list(root.rglob("*.pyc"))
-    ok("standalone skills: audio-analysis, video-analysis, take-notes each copied alone run every documented command (empty HOME, no ~/.agents)")
+    ok("standalone skills: audio-analysis, video-analysis, take-notes, translate-media each copied alone run every documented command (empty HOME, no ~/.agents)")
 
 
 def test_skill_bundles() -> None:
@@ -1435,7 +1623,8 @@ def test_skill_bundles() -> None:
             for banned in ("~/.agents", "agents_home", "$home/.agents", "bootstrap.sh", "../", "occams"):  # generic skills name no framework
                 assert banned not in body.lower() or sk.name not in MEDIA_SKILLS, f"{p} depends on {banned!r}"
     assert {t: sorted(p.parent.parent.name for p in ps) for t, ps in by_name.items()} == {
-        "transcribe": ["audio-analysis", "take-notes"], "media.py": ["take-notes", "video-analysis"]}
+        "transcribe": ["audio-analysis", "take-notes", "translate-media"], "media.py": ["take-notes", "translate-media", "video-analysis"],
+        "subs.py": ["translate-media"]}
     for tool, copies in by_name.items():
         assert len({sha256(p) for p in copies}) == 1 and len({stat.S_IMODE(os.stat(p).st_mode) for p in copies}) == 1, (
             f"vendored copies of {tool} drifted — edit one, then: cp -p {copies[0].relative_to(REPO)} {copies[1].relative_to(REPO)}")
@@ -1493,7 +1682,9 @@ def test_real_repo_install() -> None:
     assert any("# user tweak" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("scripts/analyze-video.py"))
     managed = manifest(ah)["managed"]
     assert sorted(k for k in managed if k.startswith("scripts/")) == ["scripts/project-init.py", "scripts/wiki-lint.py"]
-    bundled = ["skills/audio-analysis/scripts/transcribe", "skills/take-notes/scripts/media.py", "skills/take-notes/scripts/transcribe", "skills/video-analysis/scripts/media.py"]
+    bundled = ["skills/audio-analysis/scripts/transcribe", "skills/take-notes/scripts/media.py", "skills/take-notes/scripts/transcribe",
+               "skills/translate-media/scripts/media.py", "skills/translate-media/scripts/subs.py", "skills/translate-media/scripts/transcribe",
+               "skills/video-analysis/scripts/media.py"]
     assert sorted(k for k in managed if "/scripts/" in k and k.startswith("skills/")) == bundled
     for rel in bundled:  # installed byte-identical and executable
         assert sha256(ah / rel) == sha256(REPO / rel) == managed[rel] and stat.S_IMODE(os.stat(ah / rel).st_mode) == 0o755, rel
@@ -1520,7 +1711,7 @@ def test_real_repo_install() -> None:
 
 def test_repo_hygiene() -> None:
     assert sorted(p.name for p in (REPO / "scripts").iterdir()) == ["project-init.py", "wiki-lint.py"]  # media tools live in their skills
-    assert sorted(p.name for p in SKILLS.iterdir()) == ["audio-analysis", "t3-team", "take-notes", "video-analysis"]
+    assert sorted(p.name for p in SKILLS.iterdir()) == ["audio-analysis", "t3-team", "take-notes", "translate-media", "video-analysis"]
     for pname in ("notes.md", "wiki.md", "remember.md", "wiki-lint.md"):
         assert (REPO / "prompts" / pname).is_file(), pname
     for pf in sorted((REPO / "prompts").glob("*.md")):
@@ -1537,9 +1728,11 @@ def test_repo_hygiene() -> None:
         desc = " ".join(re.search(r"^description:(.*?)(?=^[A-Za-z_-]+:|\Z)", fm.group(1), re.S | re.M).group(1).replace(">", "", 1).split())  # type: ignore[union-attr]
         assert "Use when" in desc and "Do not use" in desc and len(desc) <= 1024, (sm, len(desc))
         assert len(txt.splitlines()) <= 160, f"{sm} exceeds the 160-line skill budget"
-    for name in MEDIA_SKILLS:  # each media skill names the other two as the place for out-of-scope requests
+    routes = {"audio-analysis": ("video-analysis", "take-notes", "translate-media"), "video-analysis": ("audio-analysis", "take-notes"),
+              "take-notes": ("audio-analysis", "video-analysis"), "translate-media": ("audio-analysis", "take-notes")}
+    for name, others in routes.items():  # each media skill names its neighbours as the place for out-of-scope requests
         desc = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8").split("---\n")[1]
-        assert all(f"(use {other})" in " ".join(desc.split()) for other in MEDIA_SKILLS if other != name), name
+        assert all(f"(use {other})" in " ".join(desc.split()) for other in others), name
     # Patterns are assembled from fragments so that this file passes its own (and any external) leak scan
     personal_path = re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+")
     private_host = re.compile("bt-" "lab-|ts" r"\.bin\.tl")
@@ -1572,6 +1765,7 @@ def main() -> int:
         test_media_fuse()
         test_media_analyze()
         test_transcribe()
+        test_subs()
         test_standalone_skills()
         test_skill_bundles()
         test_obsidian_definition()

@@ -5,7 +5,7 @@
   scenes   keyframes at visual changes -> scenes.json + keyframes/frame_NNN.jpg
   clip     size-bounded MP4 excerpt of a time range
   fuse     outline + transcript + scenes -> one evidence bundle per section
-  mux      one playable file: the recording + a subtitle track + a chapter per section
+  mux      one playable file: the recording + subtitle and audio tracks + a chapter per section
   analyze  describe a video or images through an OpenAI-compatible multimodal API
 
 Only `analyze` uses the network. Times accept seconds, MM:SS, or HH:MM:SS.
@@ -421,19 +421,36 @@ def cmd_fuse(a: argparse.Namespace) -> int:
 
 # -- mux -------------------------------------------------------------------
 
+def tracks(values: list[str], label: str) -> list[tuple[str, Path]]:
+    """(language, file) per `[LANG=]FILE`; without a prefix the language is read from a name like talk.en.srt."""
+    out = []
+    for raw in values:
+        m = re.fullmatch(r"([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)=(.+)", raw)
+        path = existing(m.group(2) if m else raw, label)
+        infix = re.search(r"\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$", path.stem)
+        out.append((m.group(1) if m else infix.group(1) if infix else "", path))
+    return out
+
+
 def cmd_mux(a: argparse.Namespace) -> int:
-    if not (a.subtitles or a.chapters):
-        die("mux needs --subtitles, --chapters, or both")
+    if not (a.subtitles or a.audio or a.chapters):
+        die("mux needs --subtitles, --audio, --chapters, or a combination")
     need("ffmpeg")
     video, out = existing(a.video, "video").resolve(), Path(a.out).resolve()
     sub_codec = {".mkv": "srt", ".mp4": "mov_text", ".m4v": "mov_text", ".mov": "mov_text"}.get(out.suffix.lower())
     if not sub_codec or out == video:
         die("--out must be a new .mkv, .mp4, .m4v, or .mov file")
-    inputs, opts, chapters = ["-i", str(video)], ["-map", "0:v?", "-map", "0:a?", "-c", "copy"], 0
-    if a.subtitles:
-        inputs += ["-i", str(existing(a.subtitles, "subtitles file"))]
-        opts += ["-map", "1:0", "-c:s", sub_codec, "-disposition:s:0", "default"]
-        opts += ["-metadata:s:s:0", f"language={a.language}"] if a.language else []
+    subs, dubs = tracks(a.subtitles, "subtitles file"), tracks(a.audio, "audio file")
+    inputs, opts, chapters = ["-i", str(video)], ["-map", "0:v?", "-map", "0:a?"], 0
+    for n, (lang, path) in enumerate(dubs, 1):  # extra audio follows the original, which stays the default track
+        inputs += ["-i", str(path)]
+        opts += ["-map", f"{n}:a:0", f"-disposition:a:{n}", "0"] + ([f"-metadata:s:a:{n}", f"language={lang}"] if lang else [])
+    opts += ["-c", "copy"]
+    for n, (lang, path) in enumerate(subs):
+        inputs += ["-i", str(path)]
+        opts += ["-map", f"{len(dubs) + n + 1}:0"] + ([f"-metadata:s:s:{n}", f"language={lang}"] if lang else [])
+    if subs:
+        opts += ["-c:s", sub_codec, "-disposition:s:0", "default"]
     with tempfile.TemporaryDirectory(prefix="media-mux-") as tmp:
         if a.chapters:
             doc = load_json(existing(a.chapters, "chapters file"), "chapters file")
@@ -455,7 +472,7 @@ def cmd_mux(a: argparse.Namespace) -> int:
         hint = "" if out.suffix.lower() == ".mkv" else " (an .mkv output holds any codec)"
         die(f"ffmpeg could not write {out.name}{hint}: {res.stderr.strip()[-300:]}")
     print(out)
-    print(f"subtitles: {'embedded' if a.subtitles else 'none'}, chapters: {chapters}, streams copied without re-encoding", file=sys.stderr)
+    print(f"subtitle tracks: {len(subs)}, extra audio tracks: {len(dubs)}, chapters: {chapters}, streams copied without re-encoding", file=sys.stderr)
     return 0
 
 
@@ -590,8 +607,9 @@ def main() -> int:
 
     s = sub.add_parser("mux", help="copy a recording into one file with a subtitle track and chapter markers")
     s.add_argument("video", help="recording to copy (no re-encode)")
-    s.add_argument("--subtitles", help="SRT or VTT to embed as the default subtitle track")
-    s.add_argument("--language", help="language code of the subtitles, e.g. en")
+    s.add_argument("--subtitles", action="append", default=[], metavar="[LANG=]FILE",
+                   help="SRT or VTT to embed; repeat for more languages, the first is shown by default")
+    s.add_argument("--audio", action="append", default=[], metavar="[LANG=]FILE", help="extra audio track, such as a voice-over; repeatable")
     s.add_argument("--chapters", help="index.json from `fuse`: one chapter per section")
     s.add_argument("--out", required=True, help="new .mkv (holds any codec) or .mp4/.m4v/.mov")
     s.set_defaults(func=cmd_mux)
