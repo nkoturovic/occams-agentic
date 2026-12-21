@@ -5,19 +5,29 @@ scratch/
 plans/
 .agents/
 
-# OS files
+# Secrets & local env
+.env
+.env.*
+*.key
+*.pem
+
+# OS & editor files
 .DS_Store
 Thumbs.db
-
-# Editor files
 *.swp
 *.swo
 *~
 
-# Python cache
+# Python caches
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
 .ruff_cache/
 
-# Node
+# Node & temporary media outputs
 node_modules/
+*.tmp
+clips/
+keyframes/
+ocr_results/

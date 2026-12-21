@@ -1,69 +1,55 @@
 ---
 name: audio-analysis
-description: Transcribe speech to text from audio or video files — generate subtitles, extract lecture notes, convert podcasts or meetings to text. Use when the user has an audio/video file and wants a transcript, subtitles, or text version of spoken content, even if they don't say "transcribe." Do not use for visual video analysis — that requires video-analysis instead.
-compatibility: Requires nix (Linux) or whisper.cpp build, and ffmpeg. Model auto-downloaded on first use.
+description: >
+  Transcribe speech to text from audio or video files — generate subtitles (SRT/VTT),
+  lecture transcripts, podcast notes, or meeting text. Use when the user has an audio
+  or video file and wants spoken content converted to text or subtitles, even if they
+  do not say "transcribe." Do not use for visual video analysis — use video-analysis instead.
+compatibility: >
+  Requires ffmpeg and a Whisper CLI on PATH (whisper-cli, whisper-cpp, faster-whisper,
+  or whisper), or optional WHISPER_NIX_FLAKE with nix.
 ---
 
-# Audio Analysis Skill
+# Audio Analysis
 
-## When to Use
+Local speech-to-text transcription using `~/.agents/scripts/transcribe`.
 
-- User asks to transcribe audio or video
-- User wants text from a lecture, podcast, meeting recording
-- User needs subtitles (SRT) from a video
-- User says "convert this to text", "transcribe this", "speech to text"
-
-## How to Transcribe
-
-Use the `~/.agents/scripts/transcribe` script — local whisper.cpp with GPU acceleration:
+## Usage
 
 ```bash
-# Basic — auto language detection, SRT output
-~/.agents/scripts/transcribe /path/to/audio.mp3
+# Default: auto language detection, SRT output in current directory
+~/.agents/scripts/transcribe /path/to/recording.mp3
 
-# Video — auto-extracts audio first, SRT named after original file in CWD
-~/.agents/scripts/transcribe /path/to/lecture.mp4
+# Video input (auto-converted to 16kHz mono WAV), explicit language and output dir
+~/.agents/scripts/transcribe /path/to/lecture.mp4 --language en --output-dir ./out
 
-# Specific language (SRT output: ./lecture.srt)
-~/.agents/scripts/transcribe /path/to/lecture.mp4 --language de
+# Plain text, WebVTT, JSON, or all formats
+~/.agents/scripts/transcribe /path/to/meeting.m4a --format txt
+~/.agents/scripts/transcribe /path/to/talk.mp4 --format all --output-dir ./transcripts
 
-# Plain text output (no timestamps), custom name
-~/.agents/scripts/transcribe /path/to/audio.mp3 -otxt -of my-notes
+# Custom model, thread count, and vocabulary priming prompt
+~/.agents/scripts/transcribe /path/to/lecture.mp4 \
+  --model large-v3-turbo --language de --threads 8 \
+  --prompt "Vorlesung über Analysis. Ableitung, Integral, Grenzwert"
 
-# Custom output path
-~/.agents/scripts/transcribe /path/to/audio.mp3 -of ~/transcript
+# Opt-in ggml model download for whisper.cpp backends
+~/.agents/scripts/transcribe /path/to/audio.wav --download-model
 ```
 
-**Default output behavior:** SRT file is written to the current working directory using the original filename (e.g. `lecture.mp4` → `./lecture.srt`). The `-of` flag (or `--output-file`) overrides this if passed explicitly. Additional whisper.cpp flags (e.g. `-otxt`, `-lrc`, `--language`, `--max-len`) are forwarded as-is.
+Pass backend-specific flags after `--` (e.g., `transcribe audio.wav -- --no-timestamps`).
 
-## What It Does
+## Backend Resolution Order
 
-1. If input is video → `ffmpeg` extracts 16kHz mono WAV audio
-2. `whisper-cli` (whisper.cpp, GPU-accelerated) transcribes speech to text
-3. By default, outputs SRT file with timestamps (or whatever format the flags request)
+1. `whisper-cli` or `whisper-cpp` on `PATH` (C++ whisper.cpp — fastest, GPU-capable).
+2. `faster-whisper` or `whisper` on `PATH` (Python Whisper CLIs).
+3. Optional Nix flake **only** when `WHISPER_NIX_FLAKE` is set in the environment and `nix` is installed.
 
-## Backend
+## Formats & Model Cache
 
-- **whisper.cpp** (C++, GPU-accelerated)
-  - **Linux:** Vulkan GPU (auto-detects AMD, NVIDIA, Intel). Override via `VK_ICD_FILENAMES` env var.
-  - **macOS:** CoreML (Metal) — whisper.cpp uses it automatically. Alternatively, use [MacWhisper](https://goodsnooze.gumroad.com/l/macwhisper) CLI for native macOS experience.
-- Model: `ggml-large-v3-turbo` (1.6 GB, excellent multilingual accuracy)
-- Model stored in `~/.local/share/occams-agentic/models/whisper/` (auto-downloaded if missing)
-- Built via nix from `github:nkoturovic/kotur-nixpkgs#whisper-cpp-vulkan` (Linux)
+- **Inputs:** Any audio or video container supported by `ffmpeg` (wav, mp3, flac, ogg, aac, m4a, opus, mp4, mkv, webm, mov, avi). Non-16kHz-mono WAV inputs are auto-converted into a temporary WAV file and cleaned up on exit.
+- **Outputs:** `srt` (default), `txt`, `vtt`, `json`, or `all`.
+- **Model cache (whisper.cpp):** `${XDG_DATA_HOME:-$HOME/.local/share}/occams-agentic/models/whisper/` (default model `large-v3-turbo`, override via `--model` or `WHISPER_MODEL`). Pass `--download-model` on first run or pass `--model /path/to/model.bin`.
 
-## Performance
+## Quality Check
 
-- CPU only: ~0.5x realtime (64 min audio → ~32 min)
-- GPU-accelerated: **~8x realtime** (64 min audio → ~8 min) — varies by GPU
-- Performance varies by hardware. Override GPU backend via `VK_ICD_FILENAMES` (Linux).
-
-## Formats Supported
-
-- Audio: wav, mp3, flac, ogg, aac, m4a, opus
-- Video: mp4, mkv, webm, mov, avi (auto-extracted to audio)
-
-## Environment
-
-- `nix` (builds whisper.cpp on Linux)
-- `ffmpeg` (audio extraction from video)
-- Model auto-downloaded on first use
+After transcription, inspect the first and last ~30 lines of the output file to verify language accuracy, timestamps, and completeness. For noisy recordings, pre-filter with `ffmpeg -i in.mp4 -af "highpass=f=200,lowpass=f=3000,afftdn" clean.wav` before transcribing.

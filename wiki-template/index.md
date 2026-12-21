@@ -1,32 +1,29 @@
 # Wiki Index
 
-Master routing table. Agent: read this first to find relevant pages.
+Master routing table. Read on demand to locate relevant pages.
 
-**Architecture:** raw/ → wiki/ (one-way compile). See [[raw/README]] for source discipline.
+**Architecture:** `raw/` → `wiki/` (one-way compile). See [[raw/README]] for source discipline.
 
 ## Overview
-- [[overview]] — High-level synthesis of the entire wiki: themes, active projects, knowledge gaps
+- [[overview]] — High-level synthesis: active projects, themes, and knowledge gaps
 
 ## Projects
 (Add per-project pages here as you initialize projects)
 
 ## Domain Knowledge
-(Cross-project facts will accumulate here)
-
-## Language Conventions
-(Add language pages as needed)
+(Cross-project facts)
 
 ## Proven Patterns
-(Reusable patterns will accumulate here)
+(Reusable patterns validated across 2+ projects)
 
 ## Concepts
-(Architectural concepts will accumulate here)
+(Architectural concepts)
 
 ## Entities
-(People, orgs, tools)
+(People, organizations, and tools)
 
 ## Source Summaries
-(Summaries of ingested sources)
+(Summaries of ingested raw sources)
 
 ## Raw Sources
-- [[raw/README]] — Immutable source materials. Wiki compiles from here.
+- [[raw/README]] — Immutable source materials

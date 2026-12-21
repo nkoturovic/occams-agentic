@@ -1,77 +1,55 @@
 ---
 name: video-analysis
-description: Analyze video files — describe visual content, extract text from screen recordings, identify UI elements and timing, summarize lectures. Use when the user has a video file (mp4, mov, webm, etc.) and wants to understand what happens in it, even if they don't explicitly ask for "analysis." Do not use for audio transcription or speech-to-text — that requires audio-analysis instead.
+description: >
+  Analyze visual content in video files — describe scenes, extract slide text or code
+  from screen recordings, identify UI elements and timing, or summarize visual lectures.
+  Use when the user has a video file (mp4, mov, webm, mkv, etc.) and wants to understand
+  what happens visually, even if they do not say "analyze." Do not use for audio-only
+  transcription or speech-to-text — use audio-analysis instead.
+compatibility: >
+  Prefer native harness/model video reading. Fallbacks use ffmpeg, lecture-media.py,
+  or analyze-video.py with OPENROUTER_API_KEY or VIDEO_API_KEY + VIDEO_API_BASE.
 ---
 
-# Video Analysis Skill
+# Video Analysis
 
-## When to Use
+## 1. Native-First (Preferred)
 
-- User asks to analyze a video file (mp4, mov, avi, webm, etc.)
-- User wants a description of what happens in a video
-- User needs text/video content extracted from a recording
-- User wants video analysis with audio track understanding (lectures, talks, etc.)
+If your active harness and model natively read video files, read the video directly. Native reading requires no extra API keys, preserves audio-visual alignment, and avoids re-encoding.
 
-## Native-First Approach
+Fall back to the tools below only when:
+- Your harness/model does not support direct video input.
+- The video exceeds your harness's native file size limit.
+- You need repeatable batch analysis over many clips.
 
-**If your harness's Read tool supports video (e.g., Claude Code with Gemini), use it directly.** This requires no external API keys and gives the best results.
+## 2. Multimodal API Fallback (`analyze-video.py`)
 
-> **Note:** OpenCode's Read tool currently does not support video — use the script below.
-
-Fall back to the script when:
-- Your harness Read tool doesn't support video (e.g., OpenCode)
-- The file exceeds your model's native size limit
-- You need batch analysis of video segments
-
-## Script: analyze-video.py
-
-Fallback for models without native video support. Uses OpenRouter → Gemini.
-Accepts video files only (not keyframe images). Max 20MB per file.
+Uses OpenRouter (`OPENROUTER_API_KEY`) or any OpenAI-compatible multimodal endpoint (`VIDEO_API_BASE` + `VIDEO_API_KEY`). Default model is configurable via `--model` or `VIDEO_MODEL` (`google/gemini-2.5-flash`).
 
 ```bash
-# Default: Gemini via OpenRouter (audio+visual)
-python3 ~/.agents/scripts/analyze-video.py /tmp/video.mp4
-
-# Specific prompt
-python3 ~/.agents/scripts/analyze-video.py /tmp/video.mp4 \
-  "Describe all visible content: slide titles, text, math formulas (LaTeX), diagrams."
-
-# Specific model
-python3 ~/.agents/scripts/analyze-video.py -m google/gemini-3.1-pro-preview /tmp/video.mp4
-```
-
-### Requirements
-
-- `OPENROUTER_API_KEY` environment variable must be set
-- Max file size: 20MB (inline base64)
-- Zero dependencies — stdlib only
-
-### Supported Formats
-
-mp4, mpeg, mov, avi, flv, mpg, webm, wmv, mkv, 3gpp
-
-## Combined Audio+Video Pipeline
-
-### Short clips (≤20MB)
-
-Gemini handles audio+visual in one call:
-
-```bash
+# Direct inline video analysis (<= 20 MB)
 python3 ~/.agents/scripts/analyze-video.py clip.mp4 \
-  "Describe all visible content and what the speaker says."
+  --prompt "Describe all visible slides, formulas (LaTeX), code, and UI actions."
+
+# Auto-compress oversized video before sending
+python3 ~/.agents/scripts/analyze-video.py talk.mp4 --compress --max-mb 18 \
+  --prompt "Summarize key visual transitions with approximate timestamps."
+
+# Image-only vision models: extract N evenly spaced PNG keyframes automatically
+python3 ~/.agents/scripts/analyze-video.py demo.mp4 --keyframes 8 \
+  --model openai/gpt-4o --json \
+  --prompt "List every UI screen and error message shown."
 ```
 
-### Long videos (>20MB)
+## 3. Local Keyframe Fallback (No External API)
 
-Two-pass approach:
+For text+image models with native image reading, extract scene-change keyframes locally and read the resulting images directly:
 
 ```bash
-# Pass 1: Audio transcription (local, no API key needed)
-~/.agents/scripts/transcribe lecture.mp4 --language en
-
-# Pass 2: Keyframe extraction + visual analysis
-mkdir -p /tmp/keyframes
-ffmpeg -i lecture.mp4 -vf "fps=1/30" -q:v 5 /tmp/keyframes/frame_%04d.jpg
-# → Read keyframe images natively with your model's vision capability
-# → Or clip segments ≤20MB and use analyze-video.py on each
+python3 ~/.agents/scripts/lecture-media.py scenes recording.mp4 --out /tmp/video-scenes
+# Inspect /tmp/video-scenes/scenes.json and read /tmp/video-scenes/keyframes/frame_*.jpg
 ```
+
+## 4. Long Videos (> 20 MB)
+
+Combine local transcription (`audio-analysis` → `~/.agents/scripts/transcribe`) with keyframe extraction (`lecture-media.py scenes`) or bounded clips (`lecture-media.py clips`). For full structured study notes from recorded lectures or talks, switch to the `lecture-notes` skill.

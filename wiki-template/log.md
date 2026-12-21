@@ -1,11 +1,9 @@
 # Wiki Log
 
-Chronological record of all changes. Agent appends here after every wiki edit.
+Newest-first record of wiki changes. Prepend new entries below this header; skim only the top ~80 lines for recent activity.
 
-## [YYYY-MM-DD] op | Summary
+## [YYYY-MM-DD] init | Template initialized
 ```
-Source: raw/...
-Pages created: ...
-Pages updated: ...
-Notes: ...
+Pages created: index.md, overview.md
+Notes: Replace this placeholder entry on first real wiki edit.
 ```

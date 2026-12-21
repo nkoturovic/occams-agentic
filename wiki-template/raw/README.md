@@ -1,19 +1,15 @@
 # Raw Sources
 
-Immutable source documents. The agent reads from here, never writes.
+Immutable source documents. Agents read from here and never edit or delete files (except `git clone`/`git pull` inside `repos/`).
 
-## Adding Sources
+## Subdirectories
 
-Drop source files into the appropriate directory:
-- Web articles/clippings → `articles/`
-- Papers/PDFs → `papers/`
-- GitHub repos → `repos/` (clone with `git clone`)
-- Forum threads → `forums/`
-- Documentation/API refs → `docs/`
-- Images/assets → `assets/`
-- Personal files → `user/`
+- `articles/` — Web articles and clippings
+- `docs/` — Specifications, RFCs, API docs
+- `papers/` — Papers and whitepapers
+- `repos/` — Symlink to `../../repos/` (cloned reference repositories)
+- `user/` — User-supplied notes and reference files
 
-**Source filename convention:** `YYYY-MM-DD_slug.ext`
+**Filename convention:** `YYYY-MM-DD_slug.ext`
 
-Once added, tell your agent to "ingest <filename>" — it will read the source,
-create a summary page, update the index, and cross-reference relevant pages.
+Once added, ask your agent to ingest the file into a compiled summary under `sources/` and link it via explicit `[[raw/...]]` references.

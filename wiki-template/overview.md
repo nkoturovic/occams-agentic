@@ -1,15 +1,12 @@
 # Wiki Overview
 
-High-level synthesis of the entire wiki.
+High-level synthesis of active knowledge. Keep current-state only.
 
 ## Active Projects
-(Projects currently being worked on — used by autonomous agents for context)
+(Summarize active projects linked from `index.md`)
+
+## Core Themes
+(Cross-project themes and architecture)
 
 ## Knowledge Gaps
-(Areas where more sources or investigation could help)
-
-## Themes
-(Cross-project themes and patterns)
-
-## Statistics
-(Page counts, source counts — populated as wiki grows)
+(Open questions and areas needing sources)

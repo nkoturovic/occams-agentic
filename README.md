@@ -1,140 +1,79 @@
 # occams-agentic
 
-A razor-sharp, harness-agnostic AI agent framework. Model-agnostic. Tool-agnostic. Open for everyone.
+A lean, harness-agnostic framework for AI coding agents — universal instructions, media & knowledge skills, stdlib CLI tools, and a 3-layer Karpathy LLM wiki installed to `~/.agents/`.
 
-## What Is This?
-
-occams-agentic provides a universal set of conventions, skills, scripts, and knowledge management patterns that work with **any** AI coding harness:
-
-- OpenCode
-- Claude Code
-- Cursor
-- Codex
-- Any agent that reads `AGENTS.md`
-
-The framework ships as a directory structure installed to `~/.agents/` — the universal agent workspace.
-
-## Quick Start
+## Quickstart
 
 ```bash
-# Clone the repo
 git clone https://github.com/nkoturovic/occams-agentic.git
 cd occams-agentic
 
-# Preview what would be installed
-./bin/bootstrap.sh --dry-run
-
-# Install to ~/.agents/
-./bin/bootstrap.sh
+./bin/bootstrap.sh --dry-run    # Preview plan; writes nothing
+./bin/bootstrap.sh              # Install to ~/.agents/
+./bin/bootstrap.sh --update     # Idempotent in-place update
+./bin/bootstrap.sh --uninstall  # Remove managed files only (keeps wiki/repos/scratch)
 ```
 
-## Prerequisites
+Requires `python3` (stdlib only) for bootstrap and Python scripts; `ffmpeg` and a Whisper CLI are optional and needed only for media skills.
 
-These tools must be on your PATH. No external API keys are required by default.
+## What's Included
 
-| Tool | Required For | Install |
-|------|-------------|---------|
-| `bash` (≥4) | `bin/bootstrap.sh` installer (macOS: stock `/bin/bash` 3.2 is refused) | `brew install bash` on macOS; preinstalled on Linux |
-| `ffmpeg` | `lecture-scenes.py`, `lecture-clips.py`, `lecture-fusion.py`, `transcribe` (video/audio processing) | `dnf install ffmpeg` or similar |
-| `wget` | `transcribe` (first model download) | `dnf install wget` or similar |
-| `gh` | `pr-integration` skill | `gh auth login` |
-| `whisper.cpp` | `transcribe` (speech-to-text) | Via nix flake or local build |
+11 managed files installed to `~/.agents/` plus an install-once `wiki-template/`:
 
-> **No external API keys are required by default.** All scripts run locally. If you use `analyze-video.py` (video fallback for harnesses without native video support), set `OPENROUTER_API_KEY` in `~/.config/secrets/env`. Other harness integrations (e.g., occams-code) may also store keys there — see their respective docs.
+- **`AGENTS.md`** — Global harness-agnostic instructions with explicit precedence (project rules, session lead prompts, and project workflow skills always win), on-demand wiki reads, top-80-line `log.md` skimming, a no-auto-init / `legacy-frozen` guard, and a built-in adversarial review invariant.
+- **Conventions (2):**
+  - `conventions/principles.md` — 7 core behavioral rules (Context First → Anti-Loop Guard).
+  - `conventions/skill-authoring.md` — Frontmatter, trigger, shadowing, and verification rules.
+- **Media & Knowledge Skills (3):**
+  - `skills/audio-analysis/SKILL.md` — Local speech-to-text via any Whisper backend (`whisper-cli`, `whisper-cpp`, `faster-whisper`, `whisper`, or optional `WHISPER_NIX_FLAKE`).
+  - `skills/video-analysis/SKILL.md` — Native-first visual video reading with `analyze-video.py` and `lecture-media.py` fallbacks.
+  - `skills/lecture-notes/SKILL.md` — 9-phase recorded lecture → structured Markdown/Obsidian study notes pipeline (LaTeX, diagrams, commentary, timestamps, quality review).
+- **Scripts (5):**
+  - `scripts/project-init.py` — Scaffolds root `AGENTS.md`, minimal `.agents/` workspace, and global wiki project entry (`--dry-run`, `--no-local`, `AGENTS_HOME`-aware).
+  - `scripts/wiki-lint.py` — Validates wikilinks (raw-safe), orphans, frontmatter dates/`type:`, unexpected vault root junk dirs, and stale project pages (`--wiki-dir`, `--json`).
+  - `scripts/transcribe` — Generic Whisper wrapper with auto-WAV conversion, format selection, and opt-in model download.
+  - `scripts/analyze-video.py` — OpenRouter / OpenAI-compatible multimodal video & keyframe analyzer (`--compress`, `--keyframes`, `--json`).
+  - `scripts/lecture-media.py` — Unified CLI with `scenes`, `fuse` (SRT/VTT/JSON), and `clips` subcommands.
+- **`wiki-template/`** — Install-once 3-layer LLM wiki (`raw/` immutable → `wiki/` compiled → `AGENTS.md` schema). Preserved if `~/.agents/wiki/index.md` already exists.
 
-## What You Get
+## Optional Media Environment Variables
 
-### Skills (6)
-| Skill | Description |
-|-------|-------------|
-| `code-review` | Adversarial author/reviewer loop: an independent fresh-context reviewer tries to refute correctness; MUST-FIX / SHOULD-FIX / NIT findings return to the original author; review repeats until an explicit clean verdict, then commit/merge |
-| `pr-integration` | GitHub PR management via `gh` CLI |
-| `agent-browser` | Browser automation for AI agents |
-| `audio-analysis` | Speech-to-text via local whisper.cpp (Vulkan GPU) |
-| `video-analysis` | Video visual analysis via Gemini |
-| `lecture-notes` | 9-phase lecture/talk → Obsidian notes pipeline (harness-agnostic) |
+No API keys are required by default — transcription, scene detection, clipping, and native harness video reading run locally. Set these only if you use optional fallbacks (for example in `~/.config/secrets/env`, mode `600`):
 
+| Variable | Used By | Purpose |
+|----------|---------|---------|
+| `WHISPER_MODEL` | `scripts/transcribe` | Default model name (default: `large-v3-turbo`) |
+| `WHISPER_NIX_FLAKE` | `scripts/transcribe` | Optional Nix flake ref fallback when no Whisper CLI is on `PATH` |
+| `OPENROUTER_API_KEY` | `scripts/analyze-video.py` | API key for default OpenRouter endpoint (`https://openrouter.ai/api/v1`) |
+| `VIDEO_API_BASE` | `scripts/analyze-video.py` | Custom OpenAI-compatible multimodal base URL |
+| `VIDEO_API_KEY` | `scripts/analyze-video.py` | API key override for `VIDEO_API_BASE` |
+| `VIDEO_MODEL` | `scripts/analyze-video.py` | Model override (default: `google/gemini-2.5-flash`) |
 
+## Multi-Harness Integration
 
+| Harness | Wiring |
+|---------|--------|
+| **T3 Code** | Loads global `AGENTS.md` and universal `~/.agents/skills/` across hosted providers |
+| **Antigravity** | Symlink `~/.agents/AGENTS.md` → `~/.gemini/AGENTS.md` and link desired skills into `~/.gemini/config/skills/` |
+| **Codex** | Symlink `~/.agents/AGENTS.md` → `~/.codex/AGENTS.md`; reads `~/.agents/skills/` natively |
+| **Pi** | Symlink `~/.agents/AGENTS.md` → `~/.pi/agent/AGENTS.md`; reads `~/.agents/skills/` natively |
+| **OpenCode v2** | Add `"instructions": ["~/.agents/AGENTS.md"]` in `opencode.jsonc`; scans `~/.agents/skills/` natively |
+| **Claude Code (optional opt-in)** | Import `@~/.agents/AGENTS.md` in `~/.claude/CLAUDE.md` only if you want global defaults in plain `claude` sessions (skip if an orchestrator manages its own prompts/skills) |
 
-### Scripts (8)
-| Script | Description |
-|--------|-------------|
-| `project-init.py` | Project workspace scaffolding: AGENTS.md + `.agents/` + wiki page |
-| `analyze-video.py` | OpenRouter → Gemini video analysis |
-| `transcribe` | Whisper.cpp wrapper with Vulkan GPU |
-| `lecture-scenes.py` | FFmpeg scene detection + keyframe extraction |
-| `lecture-fusion.py` | Audio-visual segment fusion |
-| `lecture-clips.py` | Segment video clipping |
-| `wiki-lint.py` | Wiki structure validator |
-| `repo-ingest.py` | Repository content ingestion |
+## Ownership, Safety & Uninstall
 
-### Conventions (2)
-| Convention | Description |
-|------------|-------------|
-| `principles` | Behavioral rules for all agents (context first, think before coding, simplicity, surgical changes, goal-driven, commit to decisions, anti-loop) |
-| `skill-authoring` | How to write and structure new skills |
+`bin/bootstrap.sh` tracks every managed file by SHA-256 in `~/.agents/.occams-agentic/manifest.json` (manifest v2):
 
-### Wiki Template
-Karpathy-style LLM Wiki with 3-layer architecture:
-1. **raw/** — Immutable source documents
-2. **wiki/** — LLM-compiled knowledge
-3. **AGENTS.md** — Schema for maintaining the wiki
+- **Atomic per-file writes:** Same-directory `O_EXCL` temp file + mode preservation + atomic rename; skill directories are never swapped or recursively deleted.
+- **Mode-700 backups & rotation:** Divergent destinations and user-edited pruned files are backed up to `.occams-agentic/backups/<UTC>/` (symlinks preserved as links) with mtime-ordered rotation keeping the newest 5 generations.
+- **Strict manifest & symlink/FIFO safety:** Any invalid/traversal/control-byte manifest entry disables pruning for that run and repairs cleanly; symlinked section roots (`skills`, `scripts`, `conventions`, `.occams-agentic`, `backups`) fail fatally pre-write; symlinked skill roots/ancestors and special nodes (FIFOs/sockets/devices) are skipped and never claimed or hashed.
+- **Unmanaged data stays untouched:** `wiki/`, `repos/`, `scratch/`, your own skills, and stray files are never modified or deleted — including on `./bin/bootstrap.sh --uninstall` (which validates all entries all-or-nothing before removing anything).
 
-### Structured Execution
-For heavy, multi-phase, or risky tasks, use a structured execution pattern: persistent plans, review gates, and phased execution. Each harness may provide tools for this (OpenCode: DeepWork). After completion, record outcomes in wiki `log.md` and promote durable findings to wiki concept/project pages.
-
-## Directory Structure
-
-```
-~/.agents/                        ← Framework home
-├── AGENTS.md                     ← Agent instructions (harness-agnostic)
-├── skills/                       ← Universal skills
-├── scripts/                      ← Universal scripts
-├── conventions/                  ← Framework conventions
-├── wiki/                         ← LLM Wiki (Obsidian vault)
-├── repos/                        ← Cloned reference repos
-└── scratch/                      ← Ephemeral workspace
-```
-
-## Philosophy
-
-- **Convention over configuration** — Filesystem IS the API
-- **Occam's Razor applied to frameworks** — Least abstraction that fully works
-- **Harness-agnostic** — No vendor lock-in, no harness-specific code
-- **Skill shadowing** — Harness-specific overrides win over universal defaults
-- **Wiki as memory** — Persistent knowledge beats RAG for personal setups
-
-## Harness Integrations
-
-| Harness | Integration Repo |
-|---------|-----------------|
-| OpenCode | [occams-code](https://github.com/nkoturovic/occams-code) |
-| Claude Code | Use `AGENTS.md` discovery |
-| Cursor | Use `.cursorrules` pointing to `~/.agents/` |
-| Your harness | Read `~/.agents/AGENTS.md` as system instructions |
-
-## Updating
+## Testing
 
 ```bash
-cd occams-agentic  # your clone
-git pull
-./bin/bootstrap.sh --update  # alias for install; idempotent
+bash tests/test-all.sh
 ```
-
-Managed files are tracked by sha256 in `~/.agents/.occams-agentic/manifest.json`:
-
-- Unchanged files are skipped; divergent ones are backed up to
-  `.occams-agentic/backups/<UTC stamp>/` (mode 700, newest 5 generations kept)
-  before being replaced.
-- Files dropped from the repo are pruned — user-edited ones are backed up
-  first; unmanaged files (your wiki, repos, scratch, own skills, strays) are
-  never touched.
-- Missing/corrupt/legacy-v1 manifest: nothing is pruned that run; a fresh v2
-  manifest is written.
-
-See [INSTALL.md](INSTALL.md) for the full ownership model, symlink rules,
-dual-manager warnings, and safe uninstall.
 
 ## License
 

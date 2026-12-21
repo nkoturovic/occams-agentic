@@ -2,32 +2,32 @@
 summary: "One-line takeaway"
 type: source-summary
 tags: [source]
-sources: [raw/path/to/source]
+sources: [raw/articles/YYYY-MM-DD_slug.md]
 related: []
-created: 2026-04-09
-updated: 2026-04-09
+created: YYYY-MM-DD
+updated: YYYY-MM-DD
 confidence: medium
 source_type: article
 raw_file: raw/articles/YYYY-MM-DD_slug.md
 url: https://example.com
 author: unknown
-date_published: unknown
-date_ingested: 2026-04-09
+date_published: YYYY-MM-DD
+date_ingested: YYYY-MM-DD
 ---
 
 # Source Summary Template
 
-## Why this matters
-- 
+## Why This Matters
+-
 
-## Key claims
-- 
+## Key Claims
+-
 
-## Evidence quality
-- 
+## Evidence Quality
+-
 
-## Implications for our setup
-- 
+## Implications
+-
 
 ## References
-- [ref: raw/path/to/source]
+- [ref: raw/articles/YYYY-MM-DD_slug.md]

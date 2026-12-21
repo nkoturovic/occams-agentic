@@ -1,188 +1,195 @@
 #!/usr/bin/env bash
-# transcribe — speech-to-text using whisper.cpp (local, GPU-accelerated)
+# transcribe — harness-agnostic local speech-to-text CLI
 #
-# Converts speech in audio/video files to text with timestamps.
-# Videos are auto-extracted to 16kHz mono WAV before transcription.
-# Outputs SRT by default; pass whisper-cli flags for other formats.
-#
-# whisper.cpp is built via nix from kotur-nixpkgs (local clone or GitHub).
-# Model: ggml-large-v3-turbo (1.6 GB, auto-downloaded if missing, cached in ~/.local/share/occams-agentic/models/whisper/).
-#
-# GPU backends:
-#   Linux: Vulkan (auto-detects AMD/NVIDIA/Intel ICD). Override via VK_ICD_FILENAMES.
-#   macOS: CoreML/Metal (whisper.cpp uses it automatically).
-#
-# Usage:
-#   transcribe lecture.mp4                                    # auto lang, SRT
-#   transcribe lecture.mp4 --language de                      # German
-#   transcribe audio.wav -otxt -of /tmp/notes                 # plain text
-#   transcribe podcast.mp3 --language en --no-timestamps      # no timestamps
-#   transcribe video.mp4 --output-srt --output-file ./out     # named output
-#   transcribe video.mp4 --language sr --output-dir ./out    # directed output
-
+# Resolves Whisper backends in priority order:
+#   1. whisper-cli / whisper-cpp on PATH (whisper.cpp)
+#   2. faster-whisper / whisper on PATH (Python Whisper CLI)
+#   3. Optional Nix flake when WHISPER_NIX_FLAKE is set and nix is installed
 set -euo pipefail
 
-MODEL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/occams-agentic/models/whisper"
-MODEL="${MODEL_DIR}/ggml-large-v3-turbo.bin"
-FLAKE_LOCAL="${OCCAMS_NIXPKGS_LOCAL:-}"
-FLAKE_REMOTE="github:nkoturovic/kotur-nixpkgs"
-TMP_WAV=""
+MODEL="${WHISPER_MODEL:-large-v3-turbo}"
+LANGUAGE="auto"
+FORMAT="srt"
+OUTPUT_DIR="."
+THREADS=""
+PROMPT=""
+DOWNLOAD_MODEL=false
+INPUT=""
+EXTRA_ARGS=()
+TMP_DIR=""
 TMP_MODEL=""
+MODEL_PATH=""
+MODEL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/occams-agentic/models/whisper"
 
-# ─── helpers ──────────────────────────────────────────────────────────────
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-die()  { echo "ERROR: $*" >&2; exit 1; }
+usage() {
+  cat <<'EOF'
+Usage: transcribe [options] <audio-or-video-file> [-- extra-backend-args...]
+
+Options:
+  -m, --model <name|path>     Model name or ggml .bin path (default: large-v3-turbo)
+  -l, --language <code>       Language code or 'auto' (default: auto)
+  -f, --format <fmt>          Output format: txt|srt|vtt|json|all (default: srt)
+  -o, --output-dir <dir>      Output directory (default: .)
+  -t, --threads <n>           CPU thread count
+      --prompt <text>         Initial vocabulary/context priming prompt
+      --download-model        Download missing ggml model for whisper.cpp backends
+  -h, --help                  Show this help and exit
+
+Environment:
+  WHISPER_MODEL               Override default model name
+  WHISPER_NIX_FLAKE           Optional Nix flake ref fallback (only used if set)
+EOF
+}
 
 cleanup() {
-    [[ -n "${TMP_WAV:-}" ]] && rm -f "$TMP_WAV"
-    [[ -n "${TMP_MODEL:-}" ]] && rm -f "$TMP_MODEL"
-    return 0
+  [[ -n "${TMP_DIR:-}" ]] && rm -rf -- "$TMP_DIR" 2>/dev/null || true
+  [[ -n "${TMP_MODEL:-}" ]] && rm -f -- "$TMP_MODEL" 2>/dev/null || true
+  TMP_DIR=""
+  TMP_MODEL=""
+  return 0
+}
+on_signal() {
+  local sig="$1"
+  cleanup
+  trap - "$sig" EXIT
+  kill -s "$sig" "$$"
 }
 trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 
-is_video() {
-    case "${1##*.}" in
-        wav|mp3|flac|ogg|aac|m4a|opus) return 1 ;;
-        *) return 0 ;;
-    esac
+need_val() { [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a value"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -m|--model) need_val "$@"; MODEL="$2"; shift 2 ;;
+    -l|--language) need_val "$@"; LANGUAGE="$2"; shift 2 ;;
+    -f|--format) need_val "$@"; FORMAT="$2"; shift 2 ;;
+    -o|--output-dir) need_val "$@"; OUTPUT_DIR="$2"; shift 2 ;;
+    -t|--threads) need_val "$@"; THREADS="$2"; shift 2 ;;
+    --prompt) need_val "$@"; PROMPT="$2"; shift 2 ;;
+    --download-model) DOWNLOAD_MODEL=true; shift ;;
+    --) shift; EXTRA_ARGS+=("$@"); break ;;
+    -*) die "Unknown option: $1 (use --help for usage)" ;;
+    *)
+      [[ -z "$INPUT" ]] || die "Multiple input files given: '$INPUT' and '$1'"
+      INPUT="$1"; shift ;;
+  esac
+done
+
+[[ -n "$INPUT" ]] || { usage >&2; exit 1; }
+[[ -f "$INPUT" ]] || die "File not found: $INPUT"
+case "$FORMAT" in txt|srt|vtt|json|all) ;; *) die "Invalid --format '$FORMAT' (expected: txt|srt|vtt|json|all)" ;; esac
+if [[ -n "$THREADS" && ! "$THREADS" =~ ^[1-9][0-9]*$ ]]; then
+  die "Invalid --threads '$THREADS' (expected positive integer)"
+fi
+
+# Resolve backend: whisper-cli/whisper-cpp -> faster-whisper/whisper -> optional WHISPER_NIX_FLAKE
+BACKEND_KIND=""
+BACKEND_BIN=""
+if command -v whisper-cli >/dev/null 2>&1; then
+  BACKEND_KIND="whispercpp"; BACKEND_BIN="whisper-cli"
+elif command -v whisper-cpp >/dev/null 2>&1; then
+  BACKEND_KIND="whispercpp"; BACKEND_BIN="whisper-cpp"
+elif command -v faster-whisper >/dev/null 2>&1; then
+  BACKEND_KIND="pywhisper"; BACKEND_BIN="faster-whisper"
+elif command -v whisper >/dev/null 2>&1; then
+  BACKEND_KIND="pywhisper"; BACKEND_BIN="whisper"
+elif [[ -n "${WHISPER_NIX_FLAKE:-}" ]] && command -v nix >/dev/null 2>&1; then
+  BACKEND_KIND="nix-whispercpp"; BACKEND_BIN="$WHISPER_NIX_FLAKE"
+else
+  die "No Whisper backend found. Install whisper-cli/whisper-cpp or faster-whisper/whisper on PATH, or set WHISPER_NIX_FLAKE with nix."
+fi
+
+# Prepare 16kHz mono PCM WAV unless input already matches
+is_16k_mono_wav() {
+  [[ "${1,,}" == *.wav ]] || return 1
+  command -v ffprobe >/dev/null 2>&1 || return 1
+  local info
+  info="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 "$1" 2>/dev/null || true)"
+  [[ "$info" == "pcm_s16le,16000,1" ]]
 }
 
-# ─── prerequisites ────────────────────────────────────────────────────────
+BASENAME="$(basename "$INPUT")"
+BASENAME="${BASENAME%.*}"
+[[ -n "$BASENAME" ]] || BASENAME="$(basename "$INPUT")"
+mkdir -p "$OUTPUT_DIR"
 
-command -v ffmpeg &>/dev/null || die "ffmpeg not found — required for audio extraction"
-
-# whisper-cli resolution: nix (preferred) → system whisper-cli → fail
-HAS_NIX=false
-HAS_WHISPER_CLI=false
-if command -v nix &>/dev/null; then
-    HAS_NIX=true
-elif command -v whisper-cli &>/dev/null; then
-    HAS_WHISPER_CLI=true
-    echo "Using system whisper-cli (nix not found)" >&2
-else
-    die "Neither nix nor whisper-cli found. Install one: nix (recommended) or build whisper.cpp from source. See https://github.com/ggerganov/whisper.cpp"
+AUDIO_IN="$INPUT"
+if ! is_16k_mono_wav "$INPUT"; then
+  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found — required to convert media to 16kHz mono WAV"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/occams-transcribe.XXXXXX")"
+  AUDIO_IN="$TMP_DIR/${BASENAME}.wav"
+  printf 'Converting %s -> 16kHz mono WAV...\n' "$INPUT" >&2
+  ffmpeg -y -v error -i "$INPUT" -vn -acodec pcm_s16le -ar 16000 -ac 1 "$AUDIO_IN"
 fi
 
-if [[ $# -lt 1 ]]; then
-    echo "Usage: transcribe <input> [whisper-cli flags...]" >&2
-    echo "" >&2
-    echo "Examples:" >&2
-    echo "  $0 lecture.mp4                     # auto language, SRT" >&2
-    echo "  $0 lecture.mp4 --language de       # German" >&2
-    echo "  $0 audio.wav -otxt -of /tmp/out    # plain text" >&2
-    echo "  $0 video.mp4 --output-dir ./out    # SRT in directory" >&2
-    exit 1
-fi
-
-INPUT="$1"; shift
-if [[ ! -f "$INPUT" ]]; then
-    if [[ "$INPUT" == -* ]]; then
-        die "flags must come after the file. Usage: transcribe <file> [flags]"
+# Resolve/download ggml model for whisper.cpp backends (sets MODEL_PATH in parent shell)
+resolve_ggml_model() {
+  if [[ -f "$MODEL" ]]; then
+    MODEL_PATH="$MODEL"
+    return 0
+  fi
+  local name="${MODEL#ggml-}"; name="${name%.bin}"
+  local path="${MODEL_DIR}/ggml-${name}.bin"
+  if [[ ! -f "$path" ]]; then
+    if [[ "$DOWNLOAD_MODEL" != "true" ]]; then
+      die "Whisper model not found at $path. Re-run with --download-model or pass --model /path/to/model.bin"
     fi
-    die "file not found: $INPUT"
-fi
-
-# ─── model ────────────────────────────────────────────────────────────────
-
-if [[ ! -f "$MODEL" ]]; then
-    echo "Downloading whisper model to ${MODEL_DIR} ..." >&2
-    mkdir -p "$MODEL_DIR"
-    command -v wget &>/dev/null || die "wget not found — required to download whisper model"
-    TMP_MODEL="$(mktemp "${MODEL}.tmp.XXXXXX")"
-    wget -q --show-progress \
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin" \
-        -O "$TMP_MODEL"
-    mv "$TMP_MODEL" "$MODEL"
-    TMP_MODEL=""
-    echo "Downloaded: $(du -h "$MODEL" | cut -f1)" >&2
-fi
-
-# ─── flake resolution ─────────────────────────────────────────────────────
-
-if [[ -d "$FLAKE_LOCAL/.git" ]]; then
-    FLAKE="$FLAKE_LOCAL"
-else
-    FLAKE="$FLAKE_REMOTE"
-fi
-
-# ─── audio extraction (if video) ──────────────────────────────────────────
-
-ORIGINAL_NAME="${INPUT##*/}"
-ORIGINAL_NAME="${ORIGINAL_NAME%.*}"
-
-# ─── output directory ────────────────────────────────────────────────────────
-
-OUTPUT_DIR=""
-NEW_ARGS=()
-SKIP_NEXT=false
-for arg in "$@"; do
-    if $SKIP_NEXT; then
-        if [[ "$arg" == -* ]]; then die "--output-dir requires a directory path (got flag: $arg)"; fi
-        OUTPUT_DIR="$arg"
-        SKIP_NEXT=false
-        continue
-    fi
-    if [[ "$arg" == "--output-dir" ]]; then
-        SKIP_NEXT=true
-        continue
-    fi
-    NEW_ARGS+=("$arg")
-done
-set -- ${NEW_ARGS[@]+"${NEW_ARGS[@]}"}
-if $SKIP_NEXT; then die "--output-dir requires a directory path"; fi
-if [[ -n "$OUTPUT_DIR" ]]; then mkdir -p "$OUTPUT_DIR"; fi
-
-if is_video "$INPUT"; then
-    TMP_WAV="$(mktemp /tmp/occams-agentic-transcribe-XXXXXX.wav)"
-    echo "Extracting audio from: ${INPUT} ..." >&2
-    ffmpeg -y -v error -i "$INPUT" -vn -acodec pcm_s16le -ar 16000 -ac 1 "$TMP_WAV"
-    INPUT="$TMP_WAV"
-fi
-
-# ─── GPU env (platform-aware) ──────────────────────────────────────────────
-# Vulkan GPU acceleration (Linux only). macOS uses CoreML via whisper.cpp automatically.
-# Override defaults via VK_ICD_FILENAMES env var.
-if [[ "$(uname -s)" == "Linux" ]]; then
-    # Try common Vulkan ICD paths; user override via env var takes precedence
-    if [[ -z "${VK_ICD_FILENAMES:-}" ]]; then
-        for icd in \
-            /usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
-            /usr/share/vulkan/icd.d/nvidia_icd.json \
-            /usr/share/vulkan/icd.d/intel_icd.x86_64.json; do
-            if [[ -f "$icd" ]]; then
-                export VK_ICD_FILENAMES="$icd"
-                break
-            fi
-        done
-    fi
-    export LD_LIBRARY_PATH="/run/opengl-driver/lib:/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
-
-# ─── transcribe ───────────────────────────────────────────────────────────
-
-echo "Transcribing with whisper.cpp ..." >&2
-
-# Build whisper.cpp args.  Output: alongside source video if --output-dir set, else CWD.
-WHISPER_ARGS=(-m "$MODEL" -f "$INPUT" --output-srt --print-progress)
-HAS_OUTPUT_FILE=false
-for arg in "$@"; do
-    case "$arg" in
-        -of|--output-file|-of=*|--output-file=*) HAS_OUTPUT_FILE=true ;;
-    esac
-done
-if [[ "$HAS_OUTPUT_FILE" == "false" ]]; then
-    if [[ -n "$OUTPUT_DIR" ]]; then
-        WHISPER_ARGS+=(-of "$OUTPUT_DIR/$ORIGINAL_NAME")
+    local dl_tool=""
+    if command -v curl >/dev/null 2>&1; then
+      dl_tool="curl"
+    elif command -v wget >/dev/null 2>&1; then
+      dl_tool="wget"
     else
-        WHISPER_ARGS+=(-of "$ORIGINAL_NAME")
+      die "Neither curl nor wget found — cannot download model"
     fi
-fi
+    mkdir -p "$MODEL_DIR"
+    local url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${name}.bin"
+    TMP_MODEL="$(mktemp "${path}.tmp.XXXXXX")"
+    printf 'Downloading %s -> %s...\n' "$url" "$path" >&2
+    if [[ "$dl_tool" == "curl" ]]; then
+      curl -fL --progress-bar "$url" -o "$TMP_MODEL"
+    else
+      wget -q --show-progress "$url" -O "$TMP_MODEL"
+    fi
+    mv -f "$TMP_MODEL" "$path"
+    TMP_MODEL=""
+  fi
+  MODEL_PATH="$path"
+}
 
-# Execute with available whisper-cli
-if [[ "$HAS_NIX" == "true" ]]; then
-    nix run "${FLAKE}#whisper-cpp-vulkan" -- "${WHISPER_ARGS[@]}" "$@"
-    exit $?
-elif [[ "$HAS_WHISPER_CLI" == "true" ]]; then
-    whisper-cli "${WHISPER_ARGS[@]}" "$@"
-    exit $?
+if [[ "$BACKEND_KIND" == "whispercpp" || "$BACKEND_KIND" == "nix-whispercpp" ]]; then
+  resolve_ggml_model
+  if [[ "$(uname -s)" == "Linux" && -z "${VK_ICD_FILENAMES:-}" ]]; then
+    for icd in /usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
+               /usr/share/vulkan/icd.d/nvidia_icd.json \
+               /usr/share/vulkan/icd.d/intel_icd.x86_64.json; do
+      [[ -f "$icd" ]] && { export VK_ICD_FILENAMES="$icd"; break; }
+    done
+  fi
+  ARGS=(-m "$MODEL_PATH" -f "$AUDIO_IN" -l "$LANGUAGE" -of "$OUTPUT_DIR/$BASENAME" --print-progress)
+  case "$FORMAT" in
+    txt) ARGS+=(-otxt) ;;
+    srt) ARGS+=(-osrt) ;;
+    vtt) ARGS+=(-ovtt) ;;
+    json) ARGS+=(-oj) ;;
+    all) ARGS+=(-otxt -osrt -ovtt -oj) ;;
+  esac
+  [[ -n "$THREADS" ]] && ARGS+=(-t "$THREADS")
+  [[ -n "$PROMPT" ]] && ARGS+=(--prompt "$PROMPT")
+  if [[ "$BACKEND_KIND" == "nix-whispercpp" ]]; then
+    nix run "$BACKEND_BIN" -- "${ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  else
+    "$BACKEND_BIN" "${ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  fi
+else
+  ARGS=("$AUDIO_IN" --model "$MODEL" --output_dir "$OUTPUT_DIR" --output_format "$FORMAT")
+  [[ "$LANGUAGE" != "auto" ]] && ARGS+=(--language "$LANGUAGE")
+  [[ -n "$THREADS" ]] && ARGS+=(--threads "$THREADS")
+  [[ -n "$PROMPT" ]] && ARGS+=(--initial_prompt "$PROMPT")
+  "$BACKEND_BIN" "${ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi

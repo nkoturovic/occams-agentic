@@ -1,358 +1,206 @@
 #!/usr/bin/env python3
-"""Initialize a project workspace with AGENTS.md and .agents/ structure.
+"""Initialize a project workspace (root AGENTS.md + minimal .agents/ + global wiki page).
 
-Harness-agnostic: works with OpenCode, Claude Code, Cursor, Codex, or any
-AI coding harness that reads AGENTS.md files.
-
-Creates:
-- AGENTS.md at project root (if missing)
-- .agents/ workspace with wiki, repos, scratch, skills subdirs
-- Global wiki project page + index entry + log entry
-- .gitignore entry for .agents/ (if in a git repo)
+Harness-agnostic, stdlib-only Python 3. Respects AGENTS_HOME (default ~/.agents).
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import os
 import re
 import sys
 from pathlib import Path
 
 
-WIKI_ROOT = Path.home() / ".agents" / "wiki"
-WIKI_INDEX = WIKI_ROOT / "index.md"
-WIKI_LOG = WIKI_ROOT / "log.md"
-WIKI_PROJECTS = WIKI_ROOT / "projects"
-
-
 def slugify(name: str) -> str:
-    value = name.strip().lower()
-    value = re.sub(r"[^a-z0-9]+", "-", value)
-    return value.strip("-") or "project"
+    return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-") or "project"
 
 
-def ensure_wiki_dirs() -> None:
-    WIKI_ROOT.mkdir(parents=True, exist_ok=True)
-    WIKI_PROJECTS.mkdir(parents=True, exist_ok=True)
+def resolve_agents_home() -> Path:
+    raw = os.environ.get("AGENTS_HOME")
+    return Path(raw).expanduser().resolve() if raw else (Path.home() / ".agents").resolve()
 
 
-def ensure_file(path: Path, default: str = "") -> None:
-    if not path.exists():
-        path.write_text(default, encoding="utf-8")
-
-
-def project_page_content(slug: str, project_name: str, project_path: Path) -> str:
+def project_page_text(slug: str, name: str, path: Path, local: bool) -> str:
     today = dt.date.today().isoformat()
-    return f"""---
-summary: "Working memory for {project_name}"
-type: project
-tags: [{slug}, project-memory]
-sources: []
-related:
-  - karpathy-llm-wiki
-created: {today}
-updated: {today}
-confidence: medium
----
-
-# {project_name}
-
-- Path: `{project_path}`
-- Local workspace: `{project_path}/.agents/`
-- Purpose: [fill in]
-
-## Current Context
-- [ ] Goals
-- [ ] Constraints
-- [ ] Active decisions
-
-## Session Notes
-- {today}: Project initialized via `project-init.py`
-
-## References
-- [ref: session {today}]
-
-## Related
-- [[karpathy-llm-wiki]]
-"""
-
-
-def project_agents_md(slug: str, project_name: str) -> str:
-    """Generate a minimal project-local AGENTS.md.
-
-    Only contains project-specific paths and context. No duplicated content
-    from global AGENTS.md (session protocol) — the harness
-    loads both independently. No harness-specific content — each harness
-    handles its own integration layer.
-    """
-    return f"""# {project_name}
-
-## Project Paths
-
-- **Wiki page:** `~/.agents/wiki/projects/{slug}.md`
-- **Workspace:** `.agents/` (wiki/, repos/, scratch/, skills/)
-- **Framework:** `~/.agents/AGENTS.md` (universal, always loaded by your harness)
-
-## Project Context
-
-- Purpose: [fill in]
-- Constraints: [fill in]
-- Active decisions: [fill in]
-"""
-
-
-def project_wiki_agents_md(slug: str, project_name: str) -> str:
-    return f"""# {project_name} Local Wiki Schema
-
-This project-local wiki follows the same three-layer pattern as the global
-`~/.agents/` workspace (Karpathy LLM-Wiki architecture):
-
-1. `.agents/wiki/raw/` — immutable source material. Read, don't edit.
-2. `.agents/wiki/` — durable project-local notes. Agents maintain this.
-3. `AGENTS.md` at project root — tool-discovered project instructions.
-
-## Directory Layout
-
-```
-.agents/
-├── wiki/
-│   ├── AGENTS.md          ← This file (local wiki schema)
-│   ├── index.md           ← Project-local routing table
-│   ├── log.md             ← Append-only activity log
-│   ├── overview.md        ← High-level synthesis
-│   ├── concepts/          ← Architectural concepts
-│   ├── patterns/          ← Proven reusable patterns
-│   └── raw/
-│       ├── repos/ -> ../../repos/
-│       ├── articles/
-│       ├── docs/
-│       ├── papers/
-│       └── user/
-├── repos/                 ← Cloned reference repos
-├── scratch/               ← Ephemeral workspace
-└── skills/                ← Project-specific skills
-```
-
-## Global Conventions
-
-Follow the global framework conventions:
-- **Skill authoring:** `~/.agents/conventions/skill-authoring.md` — how to write SKILL.md files
-- **Wiki maintenance:** `~/.agents/wiki/AGENTS.md` — global wiki schema
-
-## Boundary Rules
-
-- **raw/** — immutable. Agent reads, never writes.
-- **wiki/** — durable. Agent owns this layer. Write synthesized notes here.
-- **scratch/** — ephemeral. No persistence guarantees. Clean up after use.
-- **skills/** — project-specific SKILL.md files. Discovered by harness automatically.
-"""
-
-
-def project_raw_readme(project_name: str) -> str:
-    return f"""# {project_name} Raw Sources
-
-Immutable source material for this project's local wiki.
-
-- Put docs/articles/papers under the matching subdirectory.
-- Put large cloned repos under `.agents/repos/` (available through
-  `.agents/wiki/raw/repos/`).
-- Do not edit raw sources; write synthesized notes in `.agents/wiki/`.
-"""
-
-
-def ensure_project_agents_md(slug: str, project_name: str, project_path: Path) -> bool:
-    """Create a project-local AGENTS.md if it doesn't exist."""
-    agents_file = project_path / "AGENTS.md"
-    if agents_file.exists():
-        return False
-    agents_file.write_text(project_agents_md(slug, project_name), encoding="utf-8")
-    return True
-
-
-def ensure_project_workspace(slug: str, project_name: str, project_path: Path) -> bool:
-    """Create a project-local .agents/ workspace if missing."""
-    root = project_path / ".agents"
-    created = not root.exists()
-    wiki = root / "wiki"
-    raw = wiki / "raw"
-    repos = root / "repos"
-
-    for directory in (
-        wiki / "comparisons",
-        wiki / "concepts",
-        wiki / "domain",
-        wiki / "entities",
-        wiki / "languages",
-        wiki / "patterns",
-        wiki / "sources",
-        raw / "articles",
-        raw / "papers",
-        raw / "docs",
-        raw / "forums",
-        raw / "assets",
-        raw / "user",
-        raw / "session-reports",
-        raw / "_inbox",
-        repos,
-        root / "scratch",
-        root / "skills",
-    ):
-        directory.mkdir(parents=True, exist_ok=True)
-        gitkeep = directory / ".gitkeep"
-        if not gitkeep.exists():
-            gitkeep.write_text("", encoding="utf-8")
-
-    raw_repos = raw / "repos"
-    if not raw_repos.exists():
-        raw_repos.symlink_to("../../repos", target_is_directory=True)
-
-    ensure_file(wiki / "AGENTS.md", project_wiki_agents_md(slug, project_name))
-    ensure_file(
-        wiki / "index.md",
-        f"# {project_name} Local Wiki\n\n"
-        f"Project-local notes for `{project_name}`.\n\n"
-        f"Global project page: `~/.agents/wiki/projects/{slug}.md`\n\n"
-        "## Notes\n",
-    )
-    ensure_file(wiki / "log.md", f"# {project_name} Local Log\n\n")
-    ensure_file(wiki / "overview.md", f"# {project_name} Overview\n\n")
-    ensure_file(raw / "README.md", project_raw_readme(project_name))
-    return created
-
-
-def ensure_gitignore_entry(project_path: Path) -> bool:
-    """Ignore the project-local .agents/ workspace in git projects."""
-    if not (project_path / ".git").exists():
-        return False
-
-    gitignore = project_path / ".gitignore"
-    text = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
-    lines = {line.strip() for line in text.splitlines()}
-    if ".agents/" in lines or ".agents" in lines:
-        return False
-    prefix = "" if not text or text.endswith("\n") else "\n"
-    with gitignore.open("a", encoding="utf-8") as f:
-        f.write(f"{prefix}\n# AI agent workspace\n.agents/\n")
-    return True
-
-
-def ensure_project_page(
-    slug: str, project_name: str, project_path: Path
-) -> tuple[Path, bool]:
-    page = WIKI_PROJECTS / f"{slug}.md"
-    if page.exists():
-        return page, False
-    page.write_text(
-        project_page_content(slug, project_name, project_path), encoding="utf-8"
-    )
-    return page, True
-
-
-def update_index(slug: str, project_name: str) -> bool:
-    ensure_file(
-        WIKI_INDEX,
-        "# Wiki Index\n\nMaster routing table. Agent: read this first to find relevant pages.\n\n## Projects\n",
+    local_line = f"- Local workspace: `{path}/.agents/`\n" if local else ""
+    return (
+        f"---\n"
+        f'summary: "Working memory for {name}"\n'
+        f"type: project\n"
+        f"tags: [{slug}, project-memory]\n"
+        f"sources: []\n"
+        f"related: []\n"
+        f"created: {today}\n"
+        f"updated: {today}\n"
+        f"confidence: medium\n"
+        f"---\n\n"
+        f"# {name}\n\n"
+        f"- Path: `{path}`\n"
+        f"{local_line}"
+        f"- Purpose: [fill in]\n\n"
+        f"## Current Context\n"
+        f"- Goals: [fill in]\n"
+        f"- Constraints: [fill in]\n\n"
+        f"## References\n"
+        f"- [ref: session {today}]\n"
     )
 
-    text = WIKI_INDEX.read_text(encoding="utf-8")
 
-    if f"[[{slug}]]" in text:
-        return False
+def project_agents_text(slug: str, name: str) -> str:
+    return (
+        f"# {name}\n\n"
+        f"## Project Paths\n"
+        f"- Global wiki page: `~/.agents/wiki/projects/{slug}.md`\n"
+        f"- Local workspace: `.agents/` (`wiki/`, `repos/`, `scratch/`, `skills/`)\n"
+        f"- Global framework: `~/.agents/AGENTS.md`\n\n"
+        f"## Project Context\n"
+        f"- Purpose: [fill in]\n"
+        f"- Constraints: [fill in]\n"
+    )
 
-    entry = f"- [[{slug}]] — {project_name}\n"
 
-    projects_header = "## Projects"
-    if projects_header not in text:
-        text += "\n## Projects\n"
-
-    idx = text.index(projects_header) + len(projects_header)
-    remainder = text[idx:]
-    next_section = remainder.find("\n## ")
-
-    if next_section == -1:
-        insert_pos = len(text)
+def update_index(index_path: Path, slug: str, name: str, dry_run: bool) -> bool:
+    if index_path.exists():
+        text = index_path.read_text(encoding="utf-8")
     else:
-        insert_pos = idx + next_section
-
-    before = text[:insert_pos]
-    after = text[insert_pos:]
-
-    before = before.replace(
-        "(none yet — register your first project when you start coding)\n", ""
-    )
+        text = "# Wiki Index\n\n## Projects\n"
+    link_pat = re.compile(rf"(?<!!)\[\[(?:projects/)?{re.escape(slug)}(?:\.md)?(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
+    if link_pat.search(text):
+        return False
+    if "## Projects" not in text:
+        text = text.rstrip("\n") + "\n\n## Projects\n"
+    idx = text.index("## Projects") + len("## Projects")
+    nxt = text.find("\n## ", idx)
+    pos = len(text) if nxt == -1 else nxt
+    before, after = text[:pos], text[pos:]
+    before = re.sub(r"\n\((?:Add per-project pages|none yet)[^\n]*\)", "", before)
     if not before.endswith("\n"):
         before += "\n"
-
-    updated = before + entry + after
-    WIKI_INDEX.write_text(updated, encoding="utf-8")
+    updated = before + f"- [[{slug}]] — {name}\n" + after
+    if not dry_run:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_text(updated, encoding="utf-8")
     return True
 
 
-def append_log(project_name: str, project_path: Path, slug: str) -> None:
-    ensure_file(WIKI_LOG, "# Wiki Log\n\n")
+def prepend_log(log_path: Path, name: str, path: Path, slug: str, dry_run: bool) -> None:
     today = dt.date.today().isoformat()
     entry = (
-        f"\n## [{today}] init-project | {project_name}\n"
-        f"Path: {project_path}\n"
+        f"## [{today}] init-project | {name}\n"
+        f"Path: {path}\n"
         f"Page: projects/{slug}.md\n"
-        f"Notes: Initialized project wiki memory scaffold and index entry.\n"
+        f"Notes: Initialized project wiki entry.\n\n"
     )
-    with WIKI_LOG.open("a", encoding="utf-8") as f:
-        f.write(entry)
+    if dry_run:
+        return
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if not log_path.exists():
+        log_path.write_text("# Wiki Log\n\n" + entry, encoding="utf-8")
+        return
+    text = log_path.read_text(encoding="utf-8")
+    m = re.search(r"^## \[", text, flags=re.MULTILINE)
+    if m:
+        updated = text[: m.start()] + entry + text[m.start() :]
+    else:
+        sep = "" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
+        updated = text + sep + entry
+    log_path.write_text(updated, encoding="utf-8")
+
+
+def update_gitignore(project_path: Path, dry_run: bool) -> bool:
+    if not (project_path / ".git").exists():
+        return False
+    gi = project_path / ".gitignore"
+    text = gi.read_text(encoding="utf-8") if gi.exists() else ""
+    if {".agents/", ".agents"} & {line.strip() for line in text.splitlines()}:
+        return False
+    if not dry_run:
+        prefix = "" if not text or text.endswith("\n") else "\n"
+        with gi.open("a", encoding="utf-8") as fh:
+            fh.write(f"{prefix}\n# AI agent workspace\n.agents/\n")
+    return True
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Initialize project workspace (AGENTS.md + .agents/ + wiki page)"
-    )
-    parser.add_argument(
-        "--project-path", default=str(Path.cwd()), help="Project path (default: cwd)"
-    )
+    parser = argparse.ArgumentParser(description="Initialize a project workspace and global wiki entry")
+    parser.add_argument("--project-path", default=str(Path.cwd()), help="Project directory (default: cwd)")
     parser.add_argument("--name", default=None, help="Override project display name")
-    parser.add_argument(
-        "--quiet", "-q", action="store_true", help="Suppress output except errors"
-    )
+    parser.add_argument("--no-local", action="store_true", help="Only update global wiki; skip local AGENTS.md and .agents/")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned changes without writing anything")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error output")
     args = parser.parse_args()
 
-    project_path = Path(args.project_path).resolve()
-    if not project_path.exists() or not project_path.is_dir():
+    project_path = Path(args.project_path).expanduser().resolve()
+    if not project_path.is_dir():
         print(f"[ERROR] Invalid project path: {project_path}", file=sys.stderr)
         return 1
-
-    # Guard: don't init in home directory
-    if project_path == Path.home():
-        print("[ERROR] Cannot initialize project in home directory", file=sys.stderr)
+    agents_home = resolve_agents_home()
+    if project_path in (Path("/"), Path.home().resolve(), agents_home):
+        print(f"[ERROR] Refusing to initialize project at protected path: {project_path}", file=sys.stderr)
         return 1
 
-    project_name = args.name or project_path.name
-    slug = slugify(project_name)
+    name = args.name or project_path.name
+    slug = slugify(name)
+    wiki_root = agents_home / "wiki"
+    page = wiki_root / "projects" / f"{slug}.md"
+    actions: list[str] = []
 
-    ensure_wiki_dirs()
-    page, created = ensure_project_page(slug, project_name, project_path)
-    agents_created = ensure_project_agents_md(slug, project_name, project_path)
-    workspace_created = ensure_project_workspace(slug, project_name, project_path)
-    gitignore_updated = ensure_gitignore_entry(project_path)
-    index_updated = update_index(slug, project_name)
-    if created:
-        append_log(project_name, project_path, slug)
+    if not page.exists():
+        actions.append(f"create global wiki page: {page}")
+        if not args.dry_run:
+            page.parent.mkdir(parents=True, exist_ok=True)
+            page.write_text(project_page_text(slug, name, project_path, not args.no_local), encoding="utf-8")
+        prepend_log(wiki_root / "log.md", name, project_path, slug, args.dry_run)
+        actions.append(f"log entry in: {wiki_root / 'log.md'}")
+
+    if update_index(wiki_root / "index.md", slug, name, args.dry_run):
+        actions.append(f"register [[{slug}]] in: {wiki_root / 'index.md'}")
+
+    if not args.no_local:
+        agents_md = project_path / "AGENTS.md"
+        if not agents_md.exists():
+            actions.append(f"create project AGENTS.md: {agents_md}")
+            if not args.dry_run:
+                agents_md.write_text(project_agents_text(slug, name), encoding="utf-8")
+
+        local_root = project_path / ".agents"
+        local_wiki = local_root / "wiki"
+        local_raw = local_wiki / "raw"
+        local_repos = local_root / "repos"
+        for d in (local_raw, local_repos, local_root / "scratch", local_root / "skills"):
+            if not d.exists():
+                actions.append(f"mkdir: {d}")
+                if not args.dry_run:
+                    d.mkdir(parents=True, exist_ok=True)
+
+        raw_repos = local_raw / "repos"
+        if not raw_repos.exists() and not raw_repos.is_symlink():
+            actions.append(f"symlink: {raw_repos} -> ../../repos")
+            if not args.dry_run:
+                raw_repos.symlink_to("../../repos", target_is_directory=True)
+
+        for fpath, body in (
+            (local_wiki / "index.md", f"# {name} Local Wiki\n\nGlobal page: `~/.agents/wiki/projects/{slug}.md`\n\n## Notes\n"),
+            (local_wiki / "log.md", f"# {name} Local Log\n\n"),
+        ):
+            if not fpath.exists():
+                actions.append(f"create: {fpath}")
+                if not args.dry_run:
+                    fpath.write_text(body, encoding="utf-8")
+
+        if update_gitignore(project_path, args.dry_run):
+            actions.append(f"append .agents/ to: {project_path / '.gitignore'}")
 
     if not args.quiet:
-        print(f"[OK] Project wiki: {page}")
-        if created:
-            print("[OK] Created new project page")
+        prefix = "[DRY-RUN]" if args.dry_run else "[OK]"
+        if not actions:
+            print(f"{prefix} Nothing to change for {name} ({slug})")
         else:
-            print("[OK] Project page already exists")
-        if agents_created:
-            print(f"[OK] Created project AGENTS.md at {project_path / 'AGENTS.md'}")
-        if workspace_created:
-            print(f"[OK] Created project workspace at {project_path / '.agents'}")
-        if gitignore_updated:
-            print("[OK] Added .agents/ to .gitignore")
-        if index_updated:
-            print("[OK] Added entry to wiki index")
-        print("[OK] Project initialization complete")
-
+            for act in actions:
+                print(f"{prefix} {act}")
     return 0
 
 
