@@ -2,32 +2,29 @@
 name: video-analysis
 description: >
   Analyze visual content in video files — describe scenes, extract slide text or code
-  from screen recordings, identify UI elements and timing, or summarize visual lectures.
+  from screen recordings, identify UI elements and timing, or inspect short recordings.
   Use when the user has a video file (mp4, mov, webm, mkv, etc.) and wants to understand
   what happens visually, even if they do not say "analyze." Do not use for audio-only
-  transcription or speech-to-text — use audio-analysis instead.
+  transcription or speech-to-text (use audio-analysis) or full structured notes from
+  recordings (use take-notes).
 compatibility: >
-  Prefer native harness/model video reading. Fallbacks use ffmpeg, lecture-media.py,
-  or analyze-video.py with OPENROUTER_API_KEY or VIDEO_API_KEY + VIDEO_API_BASE.
+  Prefer native harness/model video reading. Fallbacks use ffmpeg, media-notes.py,
+  or analyze-video.py with OPENROUTER_API_KEY, VIDEO_API_KEY + VIDEO_API_BASE, or
+  keyless loopback VIDEO_API_BASE.
 ---
 
 # Video Analysis
 
 ## 1. Native-First (Preferred)
 
-If your active harness and model natively read video files, read the video directly. Native reading requires no extra API keys, preserves audio-visual alignment, and avoids re-encoding.
-
-Fall back to the tools below only when:
-- Your harness/model does not support direct video input.
-- The video exceeds your harness's native file size limit.
-- You need repeatable batch analysis over many clips.
+Read the video directly when your active harness and model support native video input — no extra API keys, full audio-visual alignment, zero re-encoding. Use a fallback below only if native video input is unsupported, the file exceeds native limits, or you need repeatable batch runs.
 
 ## 2. Multimodal API Fallback (`analyze-video.py`)
 
-Uses OpenRouter (`OPENROUTER_API_KEY`) or any OpenAI-compatible multimodal endpoint (`VIDEO_API_BASE` + `VIDEO_API_KEY`). Default model is configurable via `--model` or `VIDEO_MODEL` (`google/gemini-2.5-flash`).
+Calls OpenRouter (`OPENROUTER_API_KEY`) or any OpenAI-compatible multimodal endpoint (`VIDEO_API_BASE` + `VIDEO_API_KEY`; loopback `127.0.0.1` / `localhost` / `::1` endpoints run keyless without leaking ambient cloud keys). Default model: `VIDEO_MODEL` or `~google/gemini-flash-latest` (OpenRouter floating alias, e.g. `google/gemini-helium`; ultra-budget native audio+video option: `meta/muse-ember-1.1`).
 
 ```bash
-# Direct inline video analysis (<= 20 MB)
+# Direct inline video (<= 20 MB)
 python3 ~/.agents/scripts/analyze-video.py clip.mp4 \
   --prompt "Describe all visible slides, formulas (LaTeX), code, and UI actions."
 
@@ -35,21 +32,20 @@ python3 ~/.agents/scripts/analyze-video.py clip.mp4 \
 python3 ~/.agents/scripts/analyze-video.py talk.mp4 --compress --max-mb 18 \
   --prompt "Summarize key visual transitions with approximate timestamps."
 
-# Image-only vision models: extract N evenly spaced PNG keyframes automatically
+# Image-only vision models / local loopback endpoints: N 1080p-capped JPEG keyframes (with timestamps)
 python3 ~/.agents/scripts/analyze-video.py demo.mp4 --keyframes 8 \
-  --model openai/gpt-4o --json \
-  --prompt "List every UI screen and error message shown."
+  --json --prompt "List every UI screen and error shown."
 ```
 
 ## 3. Local Keyframe Fallback (No External API)
 
-For text+image models with native image reading, extract scene-change keyframes locally and read the resulting images directly:
+For models with native image reading, extract scene-change keyframes locally and inspect them directly:
 
 ```bash
-python3 ~/.agents/scripts/lecture-media.py scenes recording.mp4 --out /tmp/video-scenes
-# Inspect /tmp/video-scenes/scenes.json and read /tmp/video-scenes/keyframes/frame_*.jpg
+python3 ~/.agents/scripts/media-notes.py scenes recording.mp4 --out /tmp/video-scenes
+# Inspect /tmp/video-scenes/scenes.json and /tmp/video-scenes/keyframes/frame_*.jpg
 ```
 
 ## 4. Long Videos (> 20 MB)
 
-Combine local transcription (`audio-analysis` → `~/.agents/scripts/transcribe`) with keyframe extraction (`lecture-media.py scenes`) or bounded clips (`lecture-media.py clips`). For full structured study notes from recorded lectures or talks, switch to the `lecture-notes` skill.
+Combine local transcription (`~/.agents/scripts/transcribe`) with `media-notes.py scenes` or bounded `media-notes.py clips`. For structured notes from lectures, talks, tutorials, meetings, or podcasts, use the `take-notes` skill.

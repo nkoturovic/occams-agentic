@@ -7,27 +7,17 @@ related: []
 created: YYYY-MM-DD
 updated: YYYY-MM-DD
 confidence: medium
-source_type: article
-raw_file: raw/articles/YYYY-MM-DD_slug.md
 url: https://example.com
 author: unknown
-date_published: YYYY-MM-DD
-date_ingested: YYYY-MM-DD
 ---
 
 # Source Summary Template
 
-## Why This Matters
+## Why It Matters
 -
 
-## Key Claims
+## Key Claims & Evidence
 -
 
-## Evidence Quality
--
-
-## Implications
--
-
-## References
+## Implications & References
 - [ref: raw/articles/YYYY-MM-DD_slug.md]

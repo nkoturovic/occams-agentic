@@ -1,15 +1,9 @@
 # Raw Sources
 
-Immutable source documents. Agents read from here and never edit or delete files (except `git clone`/`git pull` inside `repos/`).
+Immutable source documents. Read-only for agents (except `git clone`/`git pull` inside `repos/`).
 
-## Subdirectories
+Create subdirectories on demand: `articles/`, `docs/`, `papers/`, `user/`, plus `repos/` (symlink to `../../repos/`).
 
-- `articles/` — Web articles and clippings
-- `docs/` — Specifications, RFCs, API docs
-- `papers/` — Papers and whitepapers
-- `repos/` — Symlink to `../../repos/` (cloned reference repositories)
-- `user/` — User-supplied notes and reference files
+**Naming:** `YYYY-MM-DD_slug.ext`
 
-**Filename convention:** `YYYY-MM-DD_slug.ext`
-
-Once added, ask your agent to ingest the file into a compiled summary under `sources/` and link it via explicit `[[raw/...]]` references.
+After adding a source, ingest it into `sources/<slug>.md` and reference it with explicit `[[raw/...]]` links.

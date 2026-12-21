@@ -1,8 +1,6 @@
 # Wiki Index
 
-Master routing table. Read on demand to locate relevant pages.
-
-**Architecture:** `raw/` → `wiki/` (one-way compile). See [[raw/README]] for source discipline.
+Master routing table (read on demand). One-way compile: `raw/` → `wiki/`. See [[raw/README]].
 
 ## Overview
 - [[overview]] — High-level synthesis: active projects, themes, and knowledge gaps
@@ -16,14 +14,8 @@ Master routing table. Read on demand to locate relevant pages.
 ## Proven Patterns
 (Reusable patterns validated across 2+ projects)
 
-## Concepts
-(Architectural concepts)
+## Concepts & Entities
+(Architectural concepts, people, organizations, tools)
 
-## Entities
-(People, organizations, and tools)
-
-## Source Summaries
-(Summaries of ingested raw sources)
-
-## Raw Sources
+## Source Summaries & Raw
 - [[raw/README]] — Immutable source materials

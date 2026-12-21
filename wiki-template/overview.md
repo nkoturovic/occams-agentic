@@ -1,12 +1,9 @@
 # Wiki Overview
 
-High-level synthesis of active knowledge. Keep current-state only.
+Current-state synthesis of active knowledge.
 
 ## Active Projects
-(Summarize active projects linked from `index.md`)
+(Summarize projects linked from `index.md`)
 
-## Core Themes
-(Cross-project themes and architecture)
-
-## Knowledge Gaps
-(Open questions and areas needing sources)
+## Core Themes & Gaps
+(Cross-project themes, architecture, and open questions)

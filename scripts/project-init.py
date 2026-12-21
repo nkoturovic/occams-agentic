@@ -1,16 +1,9 @@
 #!/usr/bin/env python3
-"""Initialize a project workspace (root AGENTS.md + minimal .agents/ + global wiki page).
-
-Harness-agnostic, stdlib-only Python 3. Respects AGENTS_HOME (default ~/.agents).
-"""
+"""Initialize a project workspace (root AGENTS.md + minimal .agents/ + global wiki page)."""
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import os
-import re
-import sys
+import argparse, datetime as dt, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 
@@ -23,100 +16,65 @@ def resolve_agents_home() -> Path:
     return Path(raw).expanduser().resolve() if raw else (Path.home() / ".agents").resolve()
 
 
+def legacy_or_tracked_agents(project_path: Path) -> str | None:
+    local = project_path / ".agents"
+    for marker in ("legacy-frozen", ".legacy-frozen", "LEGACY-FROZEN"):
+        if (local / marker).exists(): return f"found .agents/{marker}"
+    if ((project_path / ".git").exists() or local.exists()) and shutil.which("git"):
+        try:
+            res = subprocess.run(["git", "-C", str(project_path), "ls-files", "--", ".agents"], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0 and res.stdout.strip(): return ".agents/ has git-tracked files"
+        except (subprocess.SubprocessError, OSError):
+            pass
+    return None
+
+
 def project_page_text(slug: str, name: str, path: Path, local: bool) -> str:
     today = dt.date.today().isoformat()
     local_line = f"- Local workspace: `{path}/.agents/`\n" if local else ""
     return (
-        f"---\n"
-        f'summary: "Working memory for {name}"\n'
-        f"type: project\n"
-        f"tags: [{slug}, project-memory]\n"
-        f"sources: []\n"
-        f"related: []\n"
-        f"created: {today}\n"
-        f"updated: {today}\n"
-        f"confidence: medium\n"
-        f"---\n\n"
-        f"# {name}\n\n"
-        f"- Path: `{path}`\n"
-        f"{local_line}"
-        f"- Purpose: [fill in]\n\n"
-        f"## Current Context\n"
-        f"- Goals: [fill in]\n"
-        f"- Constraints: [fill in]\n\n"
-        f"## References\n"
-        f"- [ref: session {today}]\n"
-    )
-
-
-def project_agents_text(slug: str, name: str) -> str:
-    return (
-        f"# {name}\n\n"
-        f"## Project Paths\n"
-        f"- Global wiki page: `~/.agents/wiki/projects/{slug}.md`\n"
-        f"- Local workspace: `.agents/` (`wiki/`, `repos/`, `scratch/`, `skills/`)\n"
-        f"- Global framework: `~/.agents/AGENTS.md`\n\n"
-        f"## Project Context\n"
-        f"- Purpose: [fill in]\n"
-        f"- Constraints: [fill in]\n"
+        f'---\nsummary: "Working memory for {name}"\ntype: project\ntags: [{slug}, project-memory]\n'
+        f"sources: []\nrelated: []\ncreated: {today}\nupdated: {today}\nconfidence: medium\n---\n\n"
+        f"# {name}\n\n- Path: `{path}`\n{local_line}- Purpose: [fill in]\n\n"
+        f"## Current Context\n- Goals: [fill in]\n- Constraints: [fill in]\n\n## References\n- [ref: session {today}]\n"
     )
 
 
 def update_index(index_path: Path, slug: str, name: str, dry_run: bool) -> bool:
-    if index_path.exists():
-        text = index_path.read_text(encoding="utf-8")
-    else:
-        text = "# Wiki Index\n\n## Projects\n"
-    link_pat = re.compile(rf"(?<!!)\[\[(?:projects/)?{re.escape(slug)}(?:\.md)?(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
-    if link_pat.search(text):
+    text = index_path.read_text(encoding="utf-8") if index_path.exists() else "# Wiki Index\n\n## Projects\n"
+    if re.search(rf"(?<!!)\[\[(?:projects/)?{re.escape(slug)}(?:\.md)?(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]", text):
         return False
-    if "## Projects" not in text:
-        text = text.rstrip("\n") + "\n\n## Projects\n"
+    if "## Projects" not in text: text = text.rstrip("\n") + "\n\n## Projects\n"
     idx = text.index("## Projects") + len("## Projects")
-    nxt = text.find("\n## ", idx)
-    pos = len(text) if nxt == -1 else nxt
-    before, after = text[:pos], text[pos:]
-    before = re.sub(r"\n\((?:Add per-project pages|none yet)[^\n]*\)", "", before)
-    if not before.endswith("\n"):
-        before += "\n"
-    updated = before + f"- [[{slug}]] — {name}\n" + after
+    pos = len(text) if (nxt := text.find("\n## ", idx)) == -1 else nxt
+    before = re.sub(r"\n\((?:Add per-project pages|none yet)[^\n]*\)", "", text[:pos])
+    if not before.endswith("\n"): before += "\n"
     if not dry_run:
         index_path.parent.mkdir(parents=True, exist_ok=True)
-        index_path.write_text(updated, encoding="utf-8")
+        index_path.write_text(before + f"- [[{slug}]] — {name}\n" + text[pos:], encoding="utf-8")
     return True
 
 
 def prepend_log(log_path: Path, name: str, path: Path, slug: str, dry_run: bool) -> None:
+    if dry_run: return
     today = dt.date.today().isoformat()
-    entry = (
-        f"## [{today}] init-project | {name}\n"
-        f"Path: {path}\n"
-        f"Page: projects/{slug}.md\n"
-        f"Notes: Initialized project wiki entry.\n\n"
-    )
-    if dry_run:
-        return
+    entry = f"## [{today}] init-project | {name}\nPath: {path}\nPage: projects/{slug}.md\nNotes: Initialized project wiki entry.\n\n"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if not log_path.exists():
-        log_path.write_text("# Wiki Log\n\n" + entry, encoding="utf-8")
-        return
+        log_path.write_text("# Wiki Log\n\n" + entry, encoding="utf-8"); return
     text = log_path.read_text(encoding="utf-8")
-    m = re.search(r"^## \[", text, flags=re.MULTILINE)
-    if m:
+    if m := re.search(r"^## \[", text, flags=re.MULTILINE):
         updated = text[: m.start()] + entry + text[m.start() :]
     else:
-        sep = "" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
-        updated = text + sep + entry
+        updated = text + ("" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")) + entry
     log_path.write_text(updated, encoding="utf-8")
 
 
 def update_gitignore(project_path: Path, dry_run: bool) -> bool:
-    if not (project_path / ".git").exists():
-        return False
+    if not (project_path / ".git").exists(): return False
     gi = project_path / ".gitignore"
     text = gi.read_text(encoding="utf-8") if gi.exists() else ""
-    if {".agents/", ".agents", "/.agents/", "/.agents"} & {line.strip() for line in text.splitlines()}:
-        return False
+    if {".agents/", ".agents", "/.agents/", "/.agents"} & {ln.strip() for ln in text.splitlines()}: return False
     if not dry_run:
         prefix = "" if not text or text.endswith("\n") else "\n"
         with gi.open("a", encoding="utf-8") as fh:
@@ -125,28 +83,27 @@ def update_gitignore(project_path: Path, dry_run: bool) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Initialize a project workspace and global wiki entry")
-    parser.add_argument("--project-path", default=str(Path.cwd()), help="Project directory (default: cwd)")
-    parser.add_argument("--name", default=None, help="Override project display name")
-    parser.add_argument("--no-local", action="store_true", help="Only update global wiki; skip local AGENTS.md and .agents/")
-    parser.add_argument("--dry-run", action="store_true", help="Print planned changes without writing anything")
-    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error output")
-    args = parser.parse_args()
+    p = argparse.ArgumentParser(description="Initialize a project workspace and global wiki entry")
+    p.add_argument("--project-path", default=str(Path.cwd()), help="Project directory (default: cwd)")
+    p.add_argument("--name", default=None, help="Override project display name")
+    p.add_argument("--no-local", action="store_true", help="Only update global wiki; skip local AGENTS.md and .agents/")
+    p.add_argument("--dry-run", action="store_true", help="Print planned changes without writing anything")
+    p.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error output")
+    args = p.parse_args()
 
     project_path = Path(args.project_path).expanduser().resolve()
     if not project_path.is_dir():
-        print(f"[ERROR] Invalid project path: {project_path}", file=sys.stderr)
-        return 1
+        print(f"[ERROR] Invalid project path: {project_path}", file=sys.stderr); return 1
     agents_home = resolve_agents_home()
     if project_path in (Path("/"), Path.home().resolve(), agents_home):
-        print(f"[ERROR] Refusing to initialize project at protected path: {project_path}", file=sys.stderr)
+        print(f"[ERROR] Refusing to initialize project at protected path: {project_path}", file=sys.stderr); return 1
+    if not args.no_local and (reason := legacy_or_tracked_agents(project_path)):
+        print(f"[ERROR] Refusing to modify tracked or legacy-frozen .agents/ in {project_path} ({reason}); use --no-local for global wiki only", file=sys.stderr)
         return 1
 
     name = args.name or project_path.name
-    slug = slugify(name)
-    wiki_root = agents_home / "wiki"
+    slug, wiki_root, actions = slugify(name), agents_home / "wiki", []
     page = wiki_root / "projects" / f"{slug}.md"
-    actions: list[str] = []
 
     if not page.exists():
         actions.append(f"create global wiki page: {page}")
@@ -160,47 +117,31 @@ def main() -> int:
         actions.append(f"register [[{slug}]] in: {wiki_root / 'index.md'}")
 
     if not args.no_local:
-        agents_md = project_path / "AGENTS.md"
-        if not agents_md.exists():
-            actions.append(f"create project AGENTS.md: {agents_md}")
-            if not args.dry_run:
-                agents_md.write_text(project_agents_text(slug, name), encoding="utf-8")
-
-        local_root = project_path / ".agents"
-        local_wiki = local_root / "wiki"
-        local_raw = local_wiki / "raw"
-        local_repos = local_root / "repos"
-        for d in (local_raw, local_repos, local_root / "scratch", local_root / "skills"):
+        local_root, local_wiki = project_path / ".agents", project_path / ".agents" / "wiki"
+        for d in (local_wiki / "raw", local_root / "repos", local_root / "scratch", local_root / "skills"):
             if not d.exists():
                 actions.append(f"mkdir: {d}")
-                if not args.dry_run:
-                    d.mkdir(parents=True, exist_ok=True)
-
-        raw_repos = local_raw / "repos"
+                if not args.dry_run: d.mkdir(parents=True, exist_ok=True)
+        raw_repos = local_wiki / "raw" / "repos"
         if not raw_repos.exists() and not raw_repos.is_symlink():
             actions.append(f"symlink: {raw_repos} -> ../../repos")
-            if not args.dry_run:
-                raw_repos.symlink_to("../../repos", target_is_directory=True)
-
-        for fpath, body in (
+            if not args.dry_run: raw_repos.symlink_to("../../repos", target_is_directory=True)
+        for fp, body in (
+            (project_path / "AGENTS.md", f"# {name}\n\n## Project Paths\n- Global wiki page: `~/.agents/wiki/projects/{slug}.md`\n"
+             "- Local workspace: `.agents/` (`wiki/`, `repos/`, `scratch/`, `skills/`)\n- Global framework: `~/.agents/AGENTS.md`\n\n"
+             "## Project Context\n- Purpose: [fill in]\n- Constraints: [fill in]\n"),
             (local_wiki / "index.md", f"# {name} Local Wiki\n\nGlobal page: `~/.agents/wiki/projects/{slug}.md`\n\n## Notes\n"),
             (local_wiki / "log.md", f"# {name} Local Log\n\n"),
         ):
-            if not fpath.exists():
-                actions.append(f"create: {fpath}")
-                if not args.dry_run:
-                    fpath.write_text(body, encoding="utf-8")
-
+            if not fp.exists():
+                actions.append(f"create: {fp}")
+                if not args.dry_run: fp.write_text(body, encoding="utf-8")
         if update_gitignore(project_path, args.dry_run):
             actions.append(f"append .agents/ to: {project_path / '.gitignore'}")
 
     if not args.quiet:
         prefix = "[DRY-RUN]" if args.dry_run else "[OK]"
-        if not actions:
-            print(f"{prefix} Nothing to change for {name} ({slug})")
-        else:
-            for act in actions:
-                print(f"{prefix} {act}")
+        for line in actions or [f"Nothing to change for {name} ({slug})"]: print(f"{prefix} {line}")
     return 0
 
 
