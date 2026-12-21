@@ -1,9 +1,5 @@
 # Raw Sources
 
-Immutable source documents. Read-only for agents (except `git clone`/`git pull` inside `repos/`).
+Immutable source documents: added on request, never edited or deleted. Only `repos/`, a link to `../../repos/`, takes `git clone` and `git pull`.
 
-Create subdirectories on demand: `articles/`, `docs/`, `papers/`, `user/`, plus `repos/` (symlink to `../../repos/`).
-
-**Naming:** `YYYY-MM-DD_slug.ext`
-
-After adding a source, ingest it into `sources/<slug>.md` and reference it with explicit `[[raw/...]]` links.
+Name files `YYYY-MM-DD_slug.ext` under `articles/`, `docs/`, `papers/`, or `user/`, created on demand. Then summarise each in `sources/<slug>.md` and link it as `[[raw/...]]`.

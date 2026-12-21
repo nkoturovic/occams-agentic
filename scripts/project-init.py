@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, datetime as dt, json, os, re, shutil, subprocess, sys
+import argparse, datetime as dt, json, os, re, shutil, subprocess, sys, unicodedata
 from pathlib import Path
 
 FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
@@ -30,7 +30,9 @@ def strip_code(text: str) -> str:
 
 
 def slugify(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-") or "project"
+    """Letters, marks, and digits of any script stay; each run of anything else becomes one hyphen."""
+    kept = (ch if unicodedata.category(ch)[0] in "LMN" else "-" for ch in unicodedata.normalize("NFC", name).lower())
+    return re.sub(r"-+", "-", "".join(kept)).strip("-") or "project"
 
 
 def resolve_agents_home() -> Path:
@@ -51,6 +53,15 @@ def legacy_or_tracked_agents(project_path: Path) -> str | None:
     return None
 
 
+def other_owner(page: Path, project_path: Path) -> str | None:
+    """The path of a different project on this machine that the wiki page already describes."""
+    text = page.read_text(encoding="utf-8", errors="ignore") if page.is_file() else ""
+    if m := re.search(r"^-\s*\*{0,2}Path:?\*{0,2}:?\s*`([^`]+)`\s*$", text, flags=re.MULTILINE):
+        owner = os.path.expanduser(m.group(1))
+        if os.path.exists(owner) and Path(owner).resolve() != project_path: return owner
+    return None
+
+
 def project_page_text(slug: str, name: str, path: Path, local: bool) -> str:
     today = dt.date.today().isoformat()
     local_line = f"- Local workspace: `{path}/.agents/`\n" if local else ""
@@ -59,7 +70,7 @@ def project_page_text(slug: str, name: str, path: Path, local: bool) -> str:
         f"---\nsummary: {summary}\ntype: project\ntags: [{slug}, project-memory]\n"
         f"sources: []\nrelated: []\ncreated: {today}\nupdated: {today}\nconfidence: medium\n---\n\n"
         f"# {name}\n\n- Path: `{path}`\n{local_line}- Purpose: [fill in]\n\n"
-        f"## Current Context\n- Goals: [fill in]\n- Constraints: [fill in]\n\n## References\n- [ref: session {today}]\n"
+        f"## Current Context\n- Goals: [fill in]\n- Constraints: [fill in]\n\n## References\n- [ref: session {today}]\n\n## Related\n- [fill in]\n"
     )
 
 
@@ -171,6 +182,8 @@ def main() -> int:
     if not args.no_local and (reason := legacy_or_tracked_agents(project_path)):
         print(f"[ERROR] Refusing to modify tracked or legacy-frozen .agents/ in {project_path} ({reason}); use --no-local for global wiki only", file=sys.stderr)
         return 1
+    if owner := other_owner(page, project_path):
+        print(f"[ERROR] projects/{slug}.md already describes {owner}; pass --name to give this project its own page", file=sys.stderr); return 1
 
     if not os.path.lexists(page):
         actions.append(f"create global wiki page: {page}")

@@ -758,6 +758,26 @@ def test_project_init() -> None:
     assert 'summary: "Working memory for Quoted \\"App\\""' in (ah / "wiki/projects/quoted-app.md").read_text()
     assert run(pi + ["--project-path", str(qproj), "--name", "Bad\nName", "--no-local"], env=env).returncode != 0
     assert run(pi + ["--project-path", str(qproj), "--name", "   ", "--no-local"], env=env).returncode != 0
+    # A page belongs to one project: a second one of the same name is refused before anything is written, --name gives it its own
+    # page, and a page whose project is not on this machine (it moved, or the wiki is shared) does not stand in the way
+    twin = case / "elsewhere/my-app"; twin.mkdir(parents=True)
+    r_twin = run(pi + ["--project-path", str(twin)], env=env)
+    assert r_twin.returncode != 0 and str(proj) in r_twin.stderr and "--name" in r_twin.stderr and list(twin.iterdir()) == []
+    assert run(pi + ["--project-path", str(twin), "--name", "My App Two", "--quiet"], env=env).returncode == 0
+    assert "projects/my-app-two.md" in (twin / "AGENTS.md").read_text() and f"- Path: `{twin}`" in (ah / "wiki/projects/my-app-two.md").read_text()
+    moved = case / "moved/quoted-app"; moved.mkdir(parents=True); shutil.rmtree(qproj)
+    assert run(pi + ["--project-path", str(moved), "--no-local", "--quiet"], env=env).returncode == 0
+    # Names in any script keep their letters, so two of them never share a page
+    for pname, slug in (("Мој пројекат", "мој-пројекат"), ("数据 工具", "数据-工具"), ("U\u0308berblick_2", "überblick-2")):
+        (case / pname).mkdir()
+        assert run(pi + ["--project-path", str(case / pname), "--no-local", "--quiet"], env=env).returncode == 0
+        assert (ah / f"wiki/projects/{slug}.md").is_file() and f"[[{slug}]]" in (ah / "wiki/index.md").read_text(encoding="utf-8"), slug
+    # What the tool writes follows the schema it installs: the log operation is a listed one, the page ends as pages must
+    schema = (REPO / "wiki-template/AGENTS.md").read_text(encoding="utf-8")
+    ops = set(re.findall(r"^## \[[^\]]*\] (\S+) \|", (ah / "wiki/log.md").read_text(encoding="utf-8"), re.M))
+    assert ops and all(f"`{op}`" in schema for op in ops), ops
+    for page in (ah / "wiki/projects/my-app.md", REPO / "wiki-template/sources/_template-source-summary.md"):
+        assert re.findall(r"^## (.+)$", page.read_text(encoding="utf-8"), re.M)[-2:] == ["References", "Related"], page
     # update_index(): exact `## Projects` heading only (ignore `### Projects` / `## Projects Archive`) & preserve earlier `(none yet)`
     idx_case = case / "idx-case"; idx_ah = idx_case / ".agents"; idx_proj = idx_case / "idx-proj"; idx_proj.mkdir(parents=True)
     (idx_ah / "wiki").mkdir(parents=True)
@@ -796,7 +816,7 @@ def test_project_init() -> None:
     dp_proj = case / "dangling-page"; dp_proj.mkdir()
     assert run(pi + ["--project-path", str(dp_proj), "--no-local"], env=env).returncode != 0 and not dangling_tgt.exists()
     dangling_page.unlink()
-    ok("project-init.py: guards, legacy-frozen & git-tracked refusal, --dry-run, --no-local, dedup, escaping, index regex, symlink refusal, wiki-lint 0/0")
+    ok("project-init.py: guards, legacy-frozen & git-tracked refusal, --dry-run, --no-local, dedup, escaping, one page per project, names in any script, index regex, symlink refusal, wiki-lint 0/0")
 
 
 def test_wiki_lint() -> None:

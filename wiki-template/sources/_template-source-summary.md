@@ -11,7 +11,7 @@ url: https://example.com
 author: unknown
 ---
 
-# Source Summary Template
+# Source Title
 
 ## Why It Matters
 -
@@ -19,5 +19,8 @@ author: unknown
 ## Key Claims & Evidence
 -
 
-## Implications & References
+## References
 - [ref: raw/articles/YYYY-MM-DD_slug.md]
+
+## Related
+-

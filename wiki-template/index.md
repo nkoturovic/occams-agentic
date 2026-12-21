@@ -1,9 +1,9 @@
 # Wiki Index
 
-Master routing table (read on demand). One-way compile: `raw/` → `wiki/`. See [[raw/README]].
+One line per page, read on demand. Sources live in `raw/` and compile one way into pages: see [[raw/README]].
 
 ## Overview
-- [[overview]] — High-level synthesis: active projects, themes, and knowledge gaps
+- [[overview]] — Active projects, themes, and knowledge gaps
 
 ## Projects
 (Add per-project pages here as you initialize projects)
@@ -17,5 +17,5 @@ Master routing table (read on demand). One-way compile: `raw/` → `wiki/`. See 
 ## Concepts & Entities
 (Architectural concepts, people, organizations, tools)
 
-## Source Summaries & Raw
-- [[raw/README]] — Immutable source materials
+## Source Summaries
+(One page per source worth compiling)
