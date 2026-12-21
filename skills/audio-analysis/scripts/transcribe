@@ -171,6 +171,15 @@ is_16k_mono_wav() {
 BASENAME="$(basename "$INPUT")"; BASENAME="${BASENAME%.*}"
 [[ -n "$BASENAME" ]] || BASENAME="$(basename "$INPUT")"
 mkdir -p "$OUTPUT_DIR"
+OUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
+check_dests() {
+  local ext dest
+  for ext in "${FORMATS[@]}"; do
+    dest="$OUT_ABS/$BASENAME.$ext"
+    [[ ! -d "$dest" && ! -L "$dest" ]] || die "Refusing to overwrite directory or symlink: $dest"
+  done
+}
+check_dests
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/transcribe.XXXXXX")"
 STAGE_DIR="$TMP_DIR/out"
 mkdir -p "$STAGE_DIR"
@@ -260,7 +269,6 @@ snap_cues() {
     { print }' "$1" > "$TMP_DIR/snapped" && cat "$TMP_DIR/snapped" > "$1"
 }
 
-OUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
 for ext in "${FORMATS[@]}"; do
   [[ -f "$STAGE_DIR/$BASENAME.$ext" ]] || die "$BACKEND_BIN wrote no $ext output (expected $OUT_ABS/$BASENAME.$ext)"
 done
@@ -275,6 +283,10 @@ for ext in "${FORMATS[@]}"; do
     snap_cues "$staged" || printf 'WARNING: could not adjust the cue times in %s\n' "$out" >&2
   fi
   [[ -s "$staged" ]] || printf 'WARNING: %s is empty - no speech detected?\n' "$out" >&2
-  mv -f "$staged" "$out"
+done
+check_dests
+for ext in "${FORMATS[@]}"; do
+  out="$OUT_ABS/$BASENAME.$ext"
+  mv -f -- "$STAGE_DIR/$BASENAME.$ext" "$out"
   printf '%s\n' "$out"
 done

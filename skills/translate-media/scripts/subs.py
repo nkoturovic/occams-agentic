@@ -81,19 +81,27 @@ def read_cues(path: Path) -> list[tuple[float, float, str]]:
         raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except (OSError, ValueError) as e:
         die(f"cannot read {path}: {e}")
-    cues, last, prev_start, prev_end = [], "", -1.0, -1.0
+    cues, prev_lines, prev_start, prev_end = [], [], -1.0, -1.0
     for m in CUE_RE.finditer(raw):
         start, end = seconds(m.group(1)), seconds(m.group(2))
-        rolling = prev_start <= start <= prev_end + 0.05
         lines = [ln for raw_ln in m.group(3).splitlines() if (ln := " ".join(TAG_RE.sub("", raw_ln).split()))]
         if not lines:
             continue
-        fresh = [ln for ln in lines if ln != last] if rolling else lines
-        if fresh:
-            cues.append((start, end, " ".join(fresh)))
-            last, prev_start, prev_end = fresh[-1], start, end
+        overlap = 0
+        if prev_lines and prev_start <= start <= prev_end + 0.05:
+            for k in range(min(len(prev_lines), len(lines)), 0, -1):
+                if prev_lines[-k:] == lines[:k]:
+                    overlap = k
+                    break
+        if overlap == len(lines):
+            if start < prev_end - 1e-6 or end - start <= 0.1 + 1e-6:
+                prev_end = max(prev_end, end)
+                continue
+            fresh = lines
         else:
-            prev_end = max(prev_end, end)
+            fresh = lines[overlap:]
+        cues.append((start, end, " ".join(fresh)))
+        prev_lines, prev_start, prev_end = lines, start, end
     if not cues:
         die(f"no subtitle cues found in {path}")
     return sorted(cues)

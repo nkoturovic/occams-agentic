@@ -1101,14 +1101,14 @@ def test_media_clip() -> None:
         assert r.returncode == 0 and (d / "real/clip.mp4").stat().st_size > 0, r.stderr
         (d / "real/tiny.srt").write_text("1\n00:00:01,000 --> 00:00:03,000\nhello there\n")
         (d / "real/index.json").write_text(json.dumps({"sections": [{"title": "One", "start": 0, "end": 4}, {"title": "Two = 2; #2", "start": 4, "end": 12}]}))
-        for ext, codec in (("mkv", "subrip"), ("mp4", "mov_text")):
-            r = run(MP + ["mux", str(tiny), "--subtitles", f"en={d / 'real/tiny.srt'}", "--chapters", str(d / "real/index.json"),
+        for ext, codec, lang_tag in (("mkv", "subrip", "th"), ("mp4", "mov_text", "tha")):
+            r = run(MP + ["mux", str(tiny), "--subtitles", f"th={d / 'real/tiny.srt'}", "--chapters", str(d / "real/index.json"),
                           "--out", str(d / f"real/packed.{ext}")])
             assert r.returncode == 0, r.stderr
-            info = json.loads(run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_disposition=default:chapter_tags=title",
+            info = json.loads(run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_disposition=default:stream_tags=language:chapter_tags=title",
                                    "-of", "json", str(d / f"real/packed.{ext}")]).stdout)
             subs = [s for s in info["streams"] if s["codec_type"] == "subtitle"]
-            assert [s["codec_name"] for s in subs] == [codec] and subs[0]["disposition"]["default"] == 1, (ext, info)
+            assert [s["codec_name"] for s in subs] == [codec] and subs[0]["disposition"]["default"] == 1 and (subs[0].get("tags") or {}).get("language") == lang_tag, (ext, info)
             assert {s["codec_type"] for s in info["streams"]} >= {"video", "audio"} and [c["tags"]["title"] for c in info["chapters"]] == ["One", "Two = 2; #2"]
     ok("media.py clip & mux: time parsing, stream copy, re-encode ladder, subtitle track + chapters, clean failures; real-ffmpeg smoke")
 
@@ -1167,12 +1167,16 @@ printf muxed > "${{@: -1}}"
         write_exec(b / "ffprobe", f"#!/usr/bin/env bash\necho '{streams_json}'\n")
         (d / "ffmpeg.log").unlink(missing_ok=True)
         de_dub = d / "lec.de.m4a"; de_dub.write_bytes(b"0")
-        r = mux("--audio", f"sr-Latn={dub}", "--audio", str(de_dub), "--subtitles", f"en={srt}", "--subtitles", f"xx={sr}", "--out", str(d / f"cnt{count}.mp4"))
+        r = mux("--audio", f"sr-Latn={dub}", "--audio", str(de_dub), "--subtitles", f"th={srt}", "--subtitles", f"xx={sr}", "--out", str(d / f"cnt{count}.mp4"))
         assert r.returncode == 0, r.stderr
         cmd_log = (d / "ffmpeg.log").read_text()
         assert want_a in cmd_log, (count, cmd_log)
-        assert "-metadata:s:s:0 language=eng -map 4:0 -metadata:s:s:1 language=xx " in cmd_log, cmd_log
+        assert "-metadata:s:s:0 language=tha -map 4:0 -metadata:s:s:1 language=xx " in cmd_log, cmd_log
     (b / "ffprobe").unlink()
+    mod = load_media_module()
+    assert len(mod.ISO639_2) >= 184
+    for raw_lang, mp4_want, mkv_want in (("th", "tha", "th"), ("th-TH", "tha", "th-TH"), ("bo", "bod", "bo"), ("zh-Hans", "zho", "zh-Hans"), ("zu", "zul", "zu"), ("xx", "xx", "xx")):
+        assert mod.mux_lang(raw_lang, ".mp4") == mp4_want and mod.mux_lang(raw_lang, ".mkv") == mkv_want, raw_lang
     (d / "outline.json").write_text('{"sections": [{"title": "A", "start": "00:00"}]}')
     for args, tok in (([], "--subtitles, --audio, --chapters"), (["--subtitles", str(srt), "--out", str(d / "x.avi")], "must be a new .mkv"),
                       (["--subtitles", str(srt), "--out", str(vid)], "must be a new .mkv"), (["--subtitles", str(d / "no.srt"), "--out", str(d / "x.mkv")], "subtitles file not found"),
@@ -1241,10 +1245,26 @@ def test_media_fuse() -> None:
     (d / "yt.vtt").write_text("WEBVTT\nKind: captions\n\n00:00:01.000 --> 00:00:03.000 align:start position:0%\nhello<00:00:01.500><c> world</c>\n\n"
                               "00:00:03.000 --> 00:00:03.010 align:start position:0%\nhello world\n\n"
                               "00:00:03.010 --> 00:00:05.000 align:start position:0%\nhello world\nthis<00:00:03.500><c> is</c><00:00:04.000><c> new</c>\n\n"
+                              "00:00:04.000 --> 00:00:05.000 align:start position:0%\nthis is new\n\n"
                               "00:01:05.000 --> 00:01:07.000 align:start position:0%\nthis is new\n")
+    (d / "dlg.srt").write_text("1\n00:00:01,000 --> 00:00:03,000\nAre you sure?\n\n"
+                               "2\n00:00:03,000 --> 00:00:05,000\nYes.\n\n"
+                               "3\n00:00:05,000 --> 00:00:07,000\nAre you sure?\nYes.\n\n"
+                               "4\n00:00:07,000 --> 00:00:09,000\nYes.\n\n"
+                               "5\n00:00:09,000 --> 00:00:11,000\nReally?\nYes.\n\n"
+                               "6\n00:00:11,000 --> 00:00:13,000\nYes.\n\n"
+                               "7\n00:00:13,000 --> 00:00:15,000\nYes.\n\n"
+                               "8\n00:00:15,000 --> 00:00:17,000\nAre you sure?\n\n"
+                               "9\n00:00:17,000 --> 00:00:19,000\nAre you sure?\nYes.\n")
     (d / "fw.json").write_text(json.dumps({"segments": [{"start": 1.0, "end": 3.0, "text": " JSON one "}, {"start": 4.0, "end": 5.0, "text": ""}]}))
     (d / "cpp.json").write_text(json.dumps({"transcription": [{"timestamps": {"from": "00:00:02,000", "to": "00:00:04,000"}, "offsets": {"from": 2000, "to": 4000}, "text": " cpp one"}]}))
-    for name, want in (("yt.vtt", ["[00:01] hello world", "[00:03] this is new", "[01:05] this is new"]), ("fw.json", ["[00:01] JSON one"]), ("cpp.json", ["[00:02] cpp one"])):
+    for name, want in (
+        ("yt.vtt", ["[00:01] hello world", "[00:03] this is new", "[01:05] this is new"]),
+        ("dlg.srt", ["[00:01] Are you sure?", "[00:03] Yes.", "[00:05] Are you sure? Yes.", "[00:07] Yes.",
+                     "[00:09] Really? Yes.", "[00:11] Yes.", "[00:13] Yes.", "[00:15] Are you sure?", "[00:17] Yes."]),
+        ("fw.json", ["[00:01] JSON one"]),
+        ("cpp.json", ["[00:02] cpp one"]),
+    ):
         r = fuse("--outline", str(d / "one.json"), "--transcript", str(d / name), "--out", str(d / f"fmt-{name}"))
         assert r.returncode == 0, (name, r.stderr)
         assert json.loads((d / f"fmt-{name}/01.json").read_text())["timeline"][0]["lines"] == want, name
@@ -1611,6 +1631,30 @@ class WhisperModel:
     r = run([tr, "-m", str(model), "-o", str(TMP / "onone"), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
     assert r.returncode == 0 and "is empty" in r.stderr and r.stdout.strip() == str(TMP / "onone/my lecture.srt")
 
+    # Destination preflight: refuse real directory, symlink-to-directory, symlink-to-file, dangling symlink (both startup & pre-publish) without writing ANY destination
+    for kind in ("symdir", "realdir", "symfile", "dangling"):
+        o_guard = TMP / f"oguard-{kind}"; o_guard.mkdir()
+        target_dir = TMP / f"oguard-tgt-{kind}"; target_dir.mkdir()
+        target_file = target_dir / "keep.txt"; target_file.write_text("UNTOUCHED\n")
+        dest_srt = o_guard / "my lecture.srt"
+        if kind == "symdir": os.symlink(target_dir, dest_srt)
+        elif kind == "realdir": dest_srt.mkdir()
+        elif kind == "symfile": os.symlink(target_file, dest_srt)
+        else: os.symlink(target_dir / "never.srt", dest_srt)
+        r = run([tr, "-m", str(model), "-f", "all", "-o", str(o_guard), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_cpp)))
+        assert r.returncode != 0 and "Refusing to overwrite directory or symlink" in r.stderr and r.stdout == "", (kind, r.stderr)
+        assert not (o_guard / "my lecture.txt").exists() and sorted(p.name for p in target_dir.iterdir()) == ["keep.txt"], kind
+        assert target_file.read_text() == "UNTOUCHED\n" and not list(t_cpp.iterdir()), kind
+        if kind == "realdir": assert list(dest_srt.iterdir()) == []
+    # Pre-publish preflight also catches a symlink-to-directory created during transcription before publishing any staged file
+    o_race, race_tgt = TMP / "orace", TMP / "orace-tgt"; o_race.mkdir(); race_tgt.mkdir()
+    b_race = mkbin("race", True)
+    os.symlink(shutil.which("ln"), b_race / "ln")  # type: ignore[arg-type]
+    write_exec(b_race / "whisper-cli", CPP + f'ln -s "{race_tgt}" "{o_race}/my lecture.srt"\n')
+    r = run([tr, "-m", str(model), "-f", "all", "-o", str(o_race), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_race)))
+    assert r.returncode != 0 and "Refusing to overwrite directory or symlink" in r.stderr and r.stdout == "", r.stderr
+    assert not (o_race / "my lecture.txt").exists() and list(race_tgt.iterdir()) == [] and not list(t_cpp.iterdir())
+
     b_py, t_py, o_py = mkbin("py", True), TMP / "tpy", TMP / "opy"; t_py.mkdir(); o_py.mkdir()
     write_exec(b_py / "whisper", '#!/usr/bin/env bash\nset -euo pipefail\na="$1"; shift; od=. fmt=srt\nwhile [[ $# -gt 0 ]]; do case "$1" in --output_dir) od="$2"; shift 2;; --output_format) fmt="$2"; shift 2;; *) shift;; esac; done\ns="$(basename "$a")"; printf " keep indent\\n" > "${od}/${s%.*}.${fmt}"\n')
     r = run([tr, "-o", str(o_py), "-f", "srt", str(mp4)], env=clean_env(TMPDIR=str(t_py), PATH=str(b_py)))
@@ -1725,12 +1769,19 @@ def test_subs() -> None:
     (d / "outline.json").write_text(json.dumps({"sections": [{"title": "Uvod"}, {"title": "Centralna razlika", "start": "00:19"}, {"title": "Past the end", "start": 540}]}))
     r = split("--out", str(d / "by-section"), "--outline", str(d / "outline.json"))
     assert r.stdout.splitlines() == ["01.txt  00:01-00:19  cues 1-4  Uvod", "02.txt  00:19-00:31  cues 5-5  Centralna razlika"], r.stdout + r.stderr
-    # Identical dialogue a minute apart keeps BOTH cues, while rolling adjacent repeats still deduplicate
+    # Identical dialogue & replies keep every separate cue, while genuine rolling captions deduplicate cleanly
     rep = d / "rep.vtt"
     rep.write_text("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nYes.\n\n00:00:03.000 --> 00:00:03.020\nYes.\n\n"
-                   "00:00:03.020 --> 00:00:05.000\nYes.\nNext line.\n\n00:01:05.000 --> 00:01:07.000\nNext line.\n")
+                   "00:00:03.020 --> 00:00:05.000\nYes.\nNext line.\n\n00:00:04.000 --> 00:00:05.000\nNext line.\n\n"
+                   "00:01:05.000 --> 00:01:07.000\nNext line.\n\n"
+                   "00:01:10.000 --> 00:01:12.000\nAre you sure?\n\n00:01:12.000 --> 00:01:14.000\nYes.\n\n"
+                   "00:01:14.000 --> 00:01:16.000\nAre you sure?\nYes.\n\n00:01:16.000 --> 00:01:18.000\nYes.\n\n"
+                   "00:01:18.000 --> 00:01:20.000\nAre you sure?\n\n00:01:20.000 --> 00:01:22.000\nAre you sure?\nYes.\n")
     assert run(SP + ["split", str(rep), "--out", str(d / "rep-out")]).returncode == 0
-    assert (d / "rep-out/01.txt").read_text().splitlines()[1:] == ["1| Yes.", "2| Next line.", "3| Next line."]
+    assert (d / "rep-out/01.txt").read_text().splitlines()[1:] == [
+        "1| Yes.", "2| Next line.", "3| Next line.",
+        "4| Are you sure?", "5| Yes.", "6| Are you sure? Yes.", "7| Yes.", "8| Are you sure?", "9| Yes.",
+    ]
 
     # join: source timings kept, a word may sit in the neighbouring cue, a long line becomes timed two-line cues, [?] is collected
     (w / "01.en.txt").write_text("# a header is ignored\n1| Good afternoon. Today we cover numerical differentiation.\n2| We start from the Taylor series and derive the\n"
