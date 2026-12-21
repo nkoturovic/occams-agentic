@@ -732,6 +732,7 @@ def test_media_probe() -> None:
                '*silent.mp4) echo \'{"format":{"duration":"3725.0","size":"524288"},"streams":[{"codec_type":"video","width":1920,"height":1080,"disposition":{"attached_pic":0}}]}\' ;;\n'
                '*na.mp4) echo \'{"format":{"duration":"15.0","size":"N/A"},"streams":[{"codec_type":"video","width":640,"height":480}]}\' ;;\n'
                '*nodur.mp4) echo \'{"format":{"duration":"N/A"},"streams":[]}\' ;;\n'
+               '*hevc.mp4) echo \'{"format":{"duration":"10.0","size":"1024"},"streams":[{"codec_type":"video","codec_name":"hevc","width":640,"height":480}]}\' ;;\n'
                '*) echo "moov atom not found" >&2; exit 1 ;;\nesac\n')
     write_exec(b / "ffmpeg", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{d}/ffmpeg.log"\nprintf "\\xff\\xd8\\xff\\xd9" > "${{@: -1}}"\n')
     env = with_bin(b)
@@ -755,6 +756,11 @@ def test_media_probe() -> None:
     na = d / "na.mp4"; na.write_bytes(b"0" * 524288)
     pd4 = json.loads(run(MP + ["probe", str(na)], env=env, cwd=d).stdout)
     assert pd4["size_mb"] == 0.5 and pd4["duration_seconds"] == 15.0
+    # Frames asked for but none decodable (a codec this ffmpeg lacks): the report still comes, with a warning that names the codec
+    b_bad = d / "bin-bad"; b_bad.mkdir(); os.symlink(b / "ffprobe", b_bad / "ffprobe"); write_exec(b_bad / "ffmpeg", "#!/usr/bin/env bash\nexit 1\n")
+    hevc = d / "hevc.mp4"; hevc.write_bytes(b"0")
+    r = run(MP + ["probe", str(hevc), "--frames", "2", "--out", str(d / "none")], env=with_bin(b_bad), cwd=d)
+    assert r.returncode == 0 and json.loads(r.stdout)["sample_frames"] == [] and "no frame could be extracted" in r.stderr and "(hevc)" in r.stderr
     # --out alone still drives vault detection (a note folder that does not exist yet, inside the vault)
     pd5 = json.loads(run(MP + ["probe", str(pod), "--out", str(vault / "Notes/pod-notes/.work/probe")], env=env, cwd=d).stdout)
     assert pd5["obsidian_vault"] == str(vault.resolve())

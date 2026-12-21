@@ -110,7 +110,7 @@ No API key is needed: transcription and scene detection run locally, and image-c
 
 ## Safety
 
-- Every installed file is recorded by SHA-256 in `~/.agents/.occams-agentic/manifest.json`; a file you changed is backed up before it is replaced or removed.
+- Every installed file is recorded by SHA-256 in `~/.agents/.occams-agentic/manifest.json`; a file is backed up before it is replaced, and one you edited before it is removed.
 - `wiki/`, `repos/`, `scratch/`, and your own skills are never touched. A harness file that exists and differs is left alone without `--force`.
 - Writes are atomic, and the installer refuses to write through a symlinked directory.
 - `--uninstall` deletes the backups too, and leaves the links it made in harness directories for you to remove.

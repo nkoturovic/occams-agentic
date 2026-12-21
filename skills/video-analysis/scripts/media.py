@@ -148,6 +148,8 @@ def cmd_probe(a: argparse.Namespace) -> int:
         with ThreadPoolExecutor(max_workers=4) as pool:
             done = list(pool.map(lambda shot: grab(media, shot[0], shot[1], 720), shots))
         samples = [{"time": clock(t), "path": str(p)} for (t, p), good in zip(shots, done) if good]
+        if not samples:
+            print(f"Warning: no frame could be extracted; this ffmpeg may not decode the video codec ({video.get('codec_name', 'unknown')})", file=sys.stderr)
     vault = next((str(d) for start in (out, media.parent, Path.cwd().resolve()) if start
                   for d in (start, *start.parents) if (d / ".obsidian").is_dir()), None)
     try:  # same-name subtitle files beside the media: lec.srt, lec.en.vtt
@@ -605,7 +607,7 @@ def main() -> int:
     s.add_argument("--out", required=True, help="output directory (NN.json per section + index.json)")
     s.set_defaults(func=cmd_fuse)
 
-    s = sub.add_parser("mux", help="copy a recording into one file with a subtitle track and chapter markers")
+    s = sub.add_parser("mux", help="copy a recording into one file with subtitle and audio tracks and chapter markers")
     s.add_argument("video", help="recording to copy (no re-encode)")
     s.add_argument("--subtitles", action="append", default=[], metavar="[LANG=]FILE",
                    help="SRT or VTT to embed; repeat for more languages, the first is shown by default")
