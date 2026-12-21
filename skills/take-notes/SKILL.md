@@ -22,12 +22,12 @@ Produce notes someone can study instead of rewatching. **The transcript is the s
 
 ```bash
 MEDIA=/abs/path/recording.mp4     # the recording
-SRT="${MEDIA%.*}.srt"             # its transcript: beside it, where players and later runs find it
+SRT="${MEDIA%.*}.srt"             # its transcript: beside it, where players and later runs pick it up
 OUT="${MEDIA%.*}-notes"           # one folder per recording (or the folder the user names)
 WORK="$OUT/.work"                 # intermediates: reuse them when resuming, delete them at the end
 ```
 
-Deliverables: `$OUT/<Title>.md`, the frames it embeds in `$OUT/slides/`, and `$SRT`.
+Deliverables: `$OUT/<Title>.md`, the frames it embeds in `$OUT/slides/`, and `$SRT` — subtitles that mpv, VLC, and most players load on their own.
 
 ## 1. Probe
 
@@ -141,6 +141,7 @@ Findings are `MUST-FIX`, `SHOULD-FIX`, or `NIT`. Fix and re-review until the ver
 
 ## Special cases
 
+- **Portable copy** — if the user wants one playable file, run this before deleting `$WORK`: `python3 "$SKILL/scripts/media.py" mux "$MEDIA" --subtitles "$SRT" --chapters "$WORK/sections/index.json" --out "$OUT/recording.mkv"`. It copies the recording without re-encoding, embedding the subtitles and one chapter per section.
 - **Companion slides or PDF** — mine them for the Whisper prompt and prefer them to frames for static slide text (`pdftoppm -jpeg -r 150 slides.pdf "$WORK/page"` renders the pages); frames still show annotations, demos, and order.
 - **Multi-part recording** — run steps 1–4 per part with `WORK="$OUT/.work/partN"`, then write one note with a heading per part; timestamps restart in each part.
 - **Resuming** — keep what `$WORK` already holds and continue from the first gate that fails.

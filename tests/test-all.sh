@@ -660,7 +660,7 @@ class ApiServer:
 
 
 def test_media_probe() -> None:
-    for sub in ([], ["probe"], ["scenes"], ["clip"], ["fuse"], ["analyze"]):
+    for sub in ([], ["probe"], ["scenes"], ["clip"], ["fuse"], ["mux"], ["analyze"]):
         assert run(MP + sub + ["--help"]).returncode == 0
     d = TMP / "probe"; vault = d / "my-vault"; (vault / ".obsidian").mkdir(parents=True)
     lec = vault / "Courses/lec.mp4"; lec.parent.mkdir(); lec.write_bytes(b"0" * 2048)
@@ -821,7 +821,53 @@ def test_media_clip() -> None:
         assert [round(s["start_seconds"]) for s in real] == [0, 4, 8] and all(Path(s["keyframe"]).stat().st_size > 0 for s in real)
         r = run(MP + ["clip", str(tiny), "--start", "0", "--end", "2", "--out", str(d / "real/clip.mp4")])
         assert r.returncode == 0 and (d / "real/clip.mp4").stat().st_size > 0, r.stderr
-    ok("media.py clip: time parsing, stream copy, re-encode ladder, clean failure; real-ffmpeg probe/scenes/clip smoke")
+        (d / "real/tiny.srt").write_text("1\n00:00:01,000 --> 00:00:03,000\nhello there\n")
+        (d / "real/index.json").write_text(json.dumps({"sections": [{"title": "One", "start": 0, "end": 4}, {"title": "Two = 2; #2", "start": 4, "end": 12}]}))
+        for ext, codec in (("mkv", "subrip"), ("mp4", "mov_text")):
+            r = run(MP + ["mux", str(tiny), "--subtitles", str(d / "real/tiny.srt"), "--language", "en", "--chapters", str(d / "real/index.json"),
+                          "--out", str(d / f"real/packed.{ext}")])
+            assert r.returncode == 0, r.stderr
+            info = json.loads(run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_disposition=default:chapter_tags=title",
+                                   "-of", "json", str(d / f"real/packed.{ext}")]).stdout)
+            subs = [s for s in info["streams"] if s["codec_type"] == "subtitle"]
+            assert [s["codec_name"] for s in subs] == [codec] and subs[0]["disposition"]["default"] == 1, (ext, info)
+            assert {s["codec_type"] for s in info["streams"]} >= {"video", "audio"} and [c["tags"]["title"] for c in info["chapters"]] == ["One", "Two = 2; #2"]
+    ok("media.py clip & mux: time parsing, stream copy, re-encode ladder, subtitle track + chapters, clean failures; real-ffmpeg smoke")
+
+
+def test_media_mux() -> None:
+    d = TMP / "mux"; b = d / "bin"
+    write_exec(b / "ffmpeg", f'''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{d}/ffmpeg.log"
+for a in "$@"; do [[ "$a" == *chapters.ffmeta ]] && cat "$a" > "{d}/chapters.captured"; done
+[[ "$*" == *refuse* ]] && {{ echo "mock mux err" >&2; exit 1; }}
+printf muxed > "${{@: -1}}"
+''')
+    vid, srt, idx = d / "lec.mp4", d / "lec.srt", d / "index.json"
+    vid.write_bytes(b"0"); srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n")
+    idx.write_text(json.dumps({"sections": [{"title": "Intro = start; #1 \\ a\nb", "start": 0, "end": 67.5}, {"title": "Proof", "start": 67.5, "end": 180}]}))
+    mux = lambda *a: run(MP + ["mux", str(vid), *a], env=with_bin(b))
+    r = mux("--subtitles", str(srt), "--language", "en", "--chapters", str(idx), "--out", str(d / "out dir/lec.mkv"))
+    assert r.returncode == 0 and r.stdout.strip() == str(d / "out dir/lec.mkv") and "subtitles: embedded, chapters: 2" in r.stderr, r.stderr
+    log = (d / "ffmpeg.log").read_text()
+    assert f"-i {vid} -i {srt} -f ffmetadata -i " in log  # streams are copied; only the subtitle track is converted to the container's text codec
+    assert "-map 0:v? -map 0:a? -c copy -map 1:0 -c:s srt -disposition:s:0 default -metadata:s:s:0 language=en -map_chapters 2 " in log
+    assert (d / "chapters.captured").read_text() == (";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=67500\ntitle=Intro \\= start\\; \\#1 \\\\ a\\\nb\n"
+                                                     "[CHAPTER]\nTIMEBASE=1/1000\nSTART=67500\nEND=180000\ntitle=Proof\n")
+    (d / "ffmpeg.log").unlink()
+    assert mux("--subtitles", str(srt), "--out", str(d / "s.mp4")).returncode == 0 and mux("--chapters", str(idx), "--out", str(d / "c.mov")).returncode == 0
+    sub_only, chap_only = (d / "ffmpeg.log").read_text().splitlines()
+    assert "-c:s mov_text -disposition:s:0 default" in sub_only and "language=" not in sub_only and "-map_chapters" not in sub_only
+    assert "-map_chapters 1 " in chap_only and "-c:s" not in chap_only and "-map 1:0" not in chap_only
+    r = mux("--subtitles", str(srt), "--out", str(d / "refuse.mp4"))
+    assert r.returncode != 0 and "mock mux err" in r.stderr and "an .mkv output holds any codec" in r.stderr and not (d / "refuse.mp4").exists()
+    (d / "outline.json").write_text('{"sections": [{"title": "A", "start": "00:00"}]}')
+    for args, tok in (([], "--subtitles, --chapters, or both"), (["--subtitles", str(srt), "--out", str(d / "x.avi")], "must be a new .mkv"),
+                      (["--subtitles", str(srt), "--out", str(vid)], "must be a new .mkv"), (["--subtitles", str(d / "no.srt"), "--out", str(d / "x.mkv")], "subtitles file not found"),
+                      (["--chapters", str(d / "outline.json"), "--out", str(d / "x.mkv")], "not an index.json written by fuse")):
+        r = mux(*args, *([] if "--out" in args else ["--out", str(d / "x.mkv")]))
+        assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
+    ok("media.py mux: stream copy, default subtitle track per container, escaped chapters from the fuse index, clean failures")
 
 
 def test_media_fuse() -> None:
@@ -860,8 +906,8 @@ def test_media_fuse() -> None:
     assert s3["timeline"] == [{"time": "02:05", "start": 125.0, "end": 180.0, "keyframe": None, "continued": False, "lines": ["[02:10] Any questions?"]}]
     idx = json.loads((d / "sections/index.json").read_text())
     assert (idx["title"], idx["speakers"], idx["tags"], idx["media"], idx["duration_seconds"]) == ("Induction", ["Prof"], ["logic"], "/media/lec.mp4", 180.0)
-    assert [(s["id"], s["title"], s["frames"], s["lines"], Path(s["file"]).name) for s in idx["sections"]] == [
-        (1, "Intro", 1, 2, "01.json"), (2, "Proof", 1, 1, "02.json"), (3, "Q&A", 0, 1, "03.json")]
+    assert [(s["id"], s["title"], s["start"], s["end"], s["frames"], s["lines"], Path(s["file"]).name) for s in idx["sections"]] == [
+        (1, "Intro", 0.0, 67.0, 1, 2, "01.json"), (2, "Proof", 67.0, 125.0, 1, 1, "02.json"), (3, "Q&A", 125.0, 180.0, 0, 1, "03.json")]
     assert r.stdout.splitlines() == ["01.json  00:00-01:07  frames=1  lines=2  Intro", "02.json  01:07-02:05  frames=1  lines=1  Proof",
                                      "03.json  02:05-03:00  frames=0  lines=1  Q&A"]
 
@@ -1292,13 +1338,13 @@ def test_standalone_skills() -> None:
     (root / "outline-example.json").write_text(example[0])
     blocks.insert(4, f'cp "{root / "outline-example.json"}" "$WORK/outline.json"')
     inline = documented("take-notes")
-    assert [sum(f"media.py\" {sub} " in c for c in inline) for sub in ("analyze", "clip")] == [1, 1] and len(inline) == 2
+    assert [sum(f"media.py\" {sub} " in c for c in inline) for sub in ("analyze", "clip", "mux")] == [1, 1, 1] and len(inline) == 3
     with ApiServer() as api:
         script(blocks + inline, {**env, "VIDEO_API_BASE": api.base()}, cwd)
         assert [len(body["messages"][0]["content"]) for body in api.bodies] == [3]  # two keyframes + the prompt
     out = media.parent / "recording-notes"
     assert (media.parent / "recording.srt").is_file() and len(list((out / ".work/probe").glob("sample_*.jpg"))) == 6
-    assert len(list((out / ".work/keyframes").glob("frame_*.jpg"))) == 5 and (out / ".work/clips/s03.mp4").is_file()
+    assert len(list((out / ".work/keyframes").glob("frame_*.jpg"))) == 5 and (out / ".work/clips/s03.mp4").is_file() and (out / "recording.mkv").is_file()
     sec = json.loads((out / ".work/sections/01.json").read_text())
     assert sec["title"] == "Why decompose a signal?" and sec["quotes"] == [{"text": "words copied exactly from the transcript", "time": "00:01"}]
     assert [Path(sp["keyframe"]).name for sp in sec["timeline"]] == [f"frame_{i:03d}.jpg" for i in range(1, 6)]
@@ -1431,6 +1477,7 @@ def main() -> int:
         test_media_probe()
         test_media_scenes()
         test_media_clip()
+        test_media_mux()
         test_media_fuse()
         test_media_analyze()
         test_transcribe()

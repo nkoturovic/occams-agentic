@@ -5,6 +5,7 @@
   scenes   keyframes at visual changes -> scenes.json + keyframes/frame_NNN.jpg
   clip     size-bounded MP4 excerpt of a time range
   fuse     outline + transcript + scenes -> one evidence bundle per section
+  mux      one playable file: the recording + a subtitle track + a chapter per section
   analyze  describe a video or images through an OpenAI-compatible multimodal API
 
 Only `analyze` uses the network. Times accept seconds, MM:SS, or HH:MM:SS.
@@ -149,16 +150,17 @@ def cmd_probe(a: argparse.Namespace) -> int:
         samples = [{"time": clock(t), "path": str(p)} for (t, p), good in zip(shots, done) if good]
     vault = next((str(d) for start in (out, media.parent, Path.cwd().resolve()) if start
                   for d in (start, *start.parents) if (d / ".obsidian").is_dir()), None)
+    try:  # same-name subtitle files beside the media: lec.srt, lec.en.vtt
+        sidecars = sorted(str(p) for p in media.parent.iterdir() if p.suffix.lower() in (".srt", ".vtt")
+                          and (p.stem == media.stem or p.stem.startswith(media.stem + ".")))
+    except OSError:
+        sidecars = []
     print(json.dumps({
         "path": str(media), "duration_seconds": round(dur, 2), "duration": clock(dur), "size_mb": round(size / 1048576, 2),
         "has_video": video is not None, "has_audio": any(s.get("codec_type") == "audio" for s in streams),
         "resolution": f"{video['width']}x{video['height']}" if video and video.get("width") and video.get("height") else None,
-        "subtitles": {
-            "sidecar": sorted(str(p) for p in media.parent.iterdir() if p.suffix.lower() in (".srt", ".vtt")
-                              and (p.stem == media.stem or p.stem.startswith(media.stem + "."))),
-            "embedded": [f"{(s.get('tags') or {}).get('language', 'und')}:{s.get('codec_name', '?')}"
-                         for s in streams if s.get("codec_type") == "subtitle"],
-        },
+        "subtitles": {"sidecar": sidecars, "embedded": [f"{(s.get('tags') or {}).get('language', 'und')}:{s.get('codec_name', '?')}"
+                                                         for s in streams if s.get("codec_type") == "subtitle"]},
         "obsidian_vault": vault, "sample_frames": samples,
     }, indent=2, ensure_ascii=False))
     return 0
@@ -407,13 +409,53 @@ def cmd_fuse(a: argparse.Namespace) -> int:
         dump_json(path, doc)
         frames = len({sp["keyframe"] for sp in doc["timeline"] if sp["keyframe"]})
         lines = sum(len(sp["lines"]) for sp in doc["timeline"])
-        index.append({"id": doc["id"], "title": doc["title"], "start_time": doc["start_time"], "end_time": doc["end_time"],
-                      "frames": frames, "lines": lines, "file": str(path)})
+        index.append({"id": doc["id"], "title": doc["title"], "start": doc["start"], "end": doc["end"], "start_time": doc["start_time"],
+                      "end_time": doc["end_time"], "frames": frames, "lines": lines, "file": str(path)})
         print(f"{path.name}  {doc['start_time']}-{doc['end_time']}  frames={frames}  lines={lines}  {doc['title']}")
         if cues and not lines:
             print(f"Warning: section {doc['id']} has no transcript lines", file=sys.stderr)
     dump_json(out / "index.json", {**{k: v for k, v in outline.items() if k != "sections"}, "media": scene_doc.get("video"),
                                    "duration_seconds": round(total, 2), "sections": index})
+    return 0
+
+
+# -- mux -------------------------------------------------------------------
+
+def cmd_mux(a: argparse.Namespace) -> int:
+    if not (a.subtitles or a.chapters):
+        die("mux needs --subtitles, --chapters, or both")
+    need("ffmpeg")
+    video, out = existing(a.video, "video").resolve(), Path(a.out).resolve()
+    sub_codec = {".mkv": "srt", ".mp4": "mov_text", ".m4v": "mov_text", ".mov": "mov_text"}.get(out.suffix.lower())
+    if not sub_codec or out == video:
+        die("--out must be a new .mkv, .mp4, .m4v, or .mov file")
+    inputs, opts, chapters = ["-i", str(video)], ["-map", "0:v?", "-map", "0:a?", "-c", "copy"], 0
+    if a.subtitles:
+        inputs += ["-i", str(existing(a.subtitles, "subtitles file"))]
+        opts += ["-map", "1:0", "-c:s", sub_codec, "-disposition:s:0", "default"]
+        opts += ["-metadata:s:s:0", f"language={a.language}"] if a.language else []
+    with tempfile.TemporaryDirectory(prefix="media-mux-") as tmp:
+        if a.chapters:
+            doc = load_json(existing(a.chapters, "chapters file"), "chapters file")
+            try:
+                marks = [(round(float(sec["start"]) * 1000), round(float(sec["end"]) * 1000), re.sub(r"([=;#\\\n])", r"\\\1", str(sec["title"])))
+                         for sec in doc["sections"]]
+            except (KeyError, TypeError, ValueError) as e:
+                die(f"{a.chapters} is not an index.json written by fuse: {e!r}")
+            meta = Path(tmp) / "chapters.ffmeta"
+            meta.write_text(";FFMETADATA1\n" + "".join(f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={lo}\nEND={hi}\ntitle={title}\n" for lo, hi, title in marks),
+                            encoding="utf-8")
+            opts += ["-map_chapters", str(inputs.count("-i"))]
+            inputs += ["-f", "ffmetadata", "-i", str(meta)]
+            chapters = len(marks)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        res = run("ffmpeg", "-y", "-v", "error", *inputs, *opts, str(out))
+    if res.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        hint = "" if out.suffix.lower() == ".mkv" else " (an .mkv output holds any codec)"
+        die(f"ffmpeg could not write {out.name}{hint}: {res.stderr.strip()[-300:]}")
+    print(out)
+    print(f"subtitles: {'embedded' if a.subtitles else 'none'}, chapters: {chapters}, streams copied without re-encoding", file=sys.stderr)
     return 0
 
 
@@ -512,7 +554,7 @@ def cmd_analyze(a: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(prog="media.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True, metavar="{probe,scenes,clip,fuse,analyze}")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{probe,scenes,clip,fuse,mux,analyze}")
 
     s = sub.add_parser("probe", help="print media facts as JSON")
     s.add_argument("media", help="audio or video file")
@@ -545,6 +587,14 @@ def main() -> int:
     s.add_argument("--scenes", help="scenes.json from `scenes`")
     s.add_argument("--out", required=True, help="output directory (NN.json per section + index.json)")
     s.set_defaults(func=cmd_fuse)
+
+    s = sub.add_parser("mux", help="copy a recording into one file with a subtitle track and chapter markers")
+    s.add_argument("video", help="recording to copy (no re-encode)")
+    s.add_argument("--subtitles", help="SRT or VTT to embed as the default subtitle track")
+    s.add_argument("--language", help="language code of the subtitles, e.g. en")
+    s.add_argument("--chapters", help="index.json from `fuse`: one chapter per section")
+    s.add_argument("--out", required=True, help="new .mkv (holds any codec) or .mp4/.m4v/.mov")
+    s.set_defaults(func=cmd_mux)
 
     s = sub.add_parser("analyze", help="ask a multimodal API about one video or several images",
                        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=(

@@ -28,7 +28,7 @@ Requires `python3 >= 3.9` (stdlib only). `ffmpeg` and a Whisper backend (whisper
 - **Skills (4):** each a self-contained directory (`SKILL.md` + bundled `scripts/`) — see [Standalone Media Skills](#standalone-media-skills).
   - `audio-analysis` — local Whisper speech-to-text into SRT/VTT/TXT/JSON. Bundles `transcribe`.
   - `video-analysis` — what a video shows: native reading, adaptive scene keyframes, bounded clips, or a multimodal API. Bundles `media.py`.
-  - `take-notes` — recording → Markdown or Obsidian notes in six gated steps (probe, transcript, scenes, outline, write, review). Bundles both tools.
+  - `take-notes` — recording → Markdown or Obsidian notes in six gated steps (probe, transcript, scenes, outline, write, review), plus player-ready subtitles. Bundles both tools.
   - `t3-team` — multi-model, cross-family agent teams inside T3 Code with `frontier`/`budget`/`local`/`cross-family` rosters, worktree isolation, and non-author adversarial review.
 - **Scripts (2):** framework tools in `~/.agents/scripts/`.
   - `project-init.py` — Scaffolds root `AGENTS.md`, minimal `.agents/`, and global wiki entry (`--dry-run`, `--no-local`, protected-path & `legacy-frozen`/git-tracked guards).
@@ -60,7 +60,7 @@ cp -r skills/take-notes ~/.claude/skills/        # or .agents/skills/, another r
 | Tool | Bundled in | Does |
 |------|------------|------|
 | `scripts/transcribe` | `audio-analysis`, `take-notes` | Whisper wrapper (`whisper-cli`/`whisper-cpp` → Python `faster_whisper` → `whisper-ctranslate2`/`whisper` → opt-in `WHISPER_NIX_FLAKE`): auto-WAV conversion, `--denoise`, vocabulary `--prompt`, signal-safe temp cleanup; stdout lists only the files written |
-| `scripts/media.py` | `video-analysis`, `take-notes` | Stdlib + ffmpeg toolkit: `probe` (streams, subtitles, Obsidian vault, sample frames), `scenes` (noise-adaptive scene keyframes taken just before each change), `clip` (size-bounded excerpt), `fuse` (outline + transcript + scenes → verified per-section bundles), `analyze` (OpenAI-compatible multimodal API, keyless loopback) |
+| `scripts/media.py` | `video-analysis`, `take-notes` | Stdlib + ffmpeg toolkit: `probe` (streams, subtitles, Obsidian vault, sample frames), `scenes` (noise-adaptive scene keyframes taken just before each change), `clip` (size-bounded excerpt), `fuse` (outline + transcript + scenes → verified per-section bundles), `mux` (one playable copy with embedded subtitles and a chapter per section), `analyze` (OpenAI-compatible multimodal API, keyless loopback) |
 
 Each tool is one file vendored byte-identically into the skills that use it; `tests/test-all.sh` fails if the copies drift and proves every skill works from a bare copy of its directory.
 
