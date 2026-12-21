@@ -1,15 +1,14 @@
 ---
-description: Run wiki content health check
+description: Lint the global wiki and report the top findings. Fixes nothing unless asked.
 ---
-Run the wiki lint script and summarize results:
+Run the wiki linter and report; fix nothing unless asked.
 
 ```bash
 python3 ~/.agents/scripts/wiki-lint.py
 ```
 
-Then provide:
-1. A short severity summary (errors/warnings/info)
-2. Top 3 highest-impact issues to address
-3. Ask if the user wants to fix any now
+1. Counts: errors, warnings, info.
+2. The three highest-impact findings, each with its page and fix.
+3. Ask whether to fix; fixes follow `~/.agents/wiki/AGENTS.md`.
 
 $ARGUMENTS

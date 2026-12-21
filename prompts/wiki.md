@@ -1,12 +1,10 @@
 ---
-description: Show project wiki and relevant knowledge
+description: Summarise what the global wiki knows about this project, or a named one. Read-only; /remember writes.
 ---
-Read and summarise the project wiki page for the current working directory.
+Summarise what the wiki knows about this project, or the one named below. Read-only.
 
-Steps:
-1. Run `pwd` to get the current project path
-2. Read `~/.agents/wiki/index.md` to find the matching project entry
-3. Read the matching project wiki page from `~/.agents/wiki/projects/`
-4. Summarise: purpose, current context, known failure modes, and any relevant conventions or patterns
+1. Find the project's entry in `~/.agents/wiki/index.md`. None: say so and stop.
+2. Read `~/.agents/wiki/projects/<slug>.md`, following its links only as far as the answer needs.
+3. Report purpose, current state, constraints, and known failure modes, citing the pages used.
 
 $ARGUMENTS

@@ -557,7 +557,7 @@ def main() -> int:
         ("--force", "Overwrite conflicting harness files (backing up first)"),
         ("--no-wiki", "Skip install-once wiki template bootstrap"),
         ("--no-harness", "Leave harness directories alone: no wiring on install, no unlinking on uninstall"),
-        ("--claude", "Alias for --with claude: wire ~/.claude/CLAUDE.md when ~/.claude/ exists"),
+        ("--claude", "Alias for --with claude: wire ~/.claude/ (CLAUDE.md, commands/, skills/) when ~/.claude/ exists"),
         ("--version", "Print version and exit"),
     ):
         p.add_argument(flag, action="store_true", help=h)

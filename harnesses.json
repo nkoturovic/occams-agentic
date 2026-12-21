@@ -5,5 +5,5 @@
   "pi":       {"label": "Pi", "dir": ".pi/agent", "instructions": "AGENTS.md", "prompts": "prompts"},
   "opencode": {"label": "OpenCode", "dir": ".config/opencode", "prompts": "commands"},
   "octet":    {"label": "Octet", "dir": ".octet", "instructions": "AGENTS.md", "prompts": "prompts", "copy": true},
-  "claude":   {"label": "Claude Code", "dir": ".claude", "instructions": "CLAUDE.md", "opt_in": true}
+  "claude":   {"label": "Claude Code", "dir": ".claude", "instructions": "CLAUDE.md", "prompts": "commands", "skills": "skills", "opt_in": true}
 }

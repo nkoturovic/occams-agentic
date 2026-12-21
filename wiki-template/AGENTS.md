@@ -1,21 +1,18 @@
 # LLM Wiki Schema
 
-Persistent 3-layer Karpathy knowledge base:
-1. **`raw/`** — Immutable sources. Read-only (exception: `git clone`/`git pull` inside `repos/`).
-2. **`wiki/`** — Compiled Markdown pages owned by the agent and curated with the human.
-3. **`AGENTS.md`** — This schema. Ephemeral scratch goes in `~/.agents/scratch/`.
+Schema for this vault: `index.md` routes, `overview.md` synthesises, `log.md` is history, this file governs.
 
-## Layout & Hygiene
+## Layers
 
-Root files: `AGENTS.md`, `index.md` (routing catalog), `log.md` (newest-first, skim top ~80 lines), `overview.md` (synthesis).
-Category dirs (created on demand): `concepts/`, `domain/`, `entities/`, `patterns/`, `projects/`, `sources/`, `raw/` (`articles/`, `docs/`, `papers/`, `user/`, `repos/ -> ../../repos`).
+1. **`raw/`** — immutable sources, added at the human's request as `raw/<category>/YYYY-MM-DD_slug.ext` (`articles/`, `docs/`, `papers/`, `user/`; `repos/` links to `../../repos`). Keep paths stable.
+2. **Pages** — one topic each, in the directory of their `type`: `concepts/`, `entities/`, `projects/`, `domain/`, `patterns/`, `languages/`, `comparisons/`, `sources/`. No other root directories (`Clippings/`, `Untitled/`, `Templates/`, `Attachments/`).
+3. **This schema.** Scratch stays outside the vault, in `~/.agents/scratch/`.
 
-- **No root junk dirs:** Never create `Clippings/`, `Untitled/`, `Templates/`, or `Attachments/` at root. Put incoming raw files in `raw/<category>/YYYY-MM-DD_slug.ext`.
-- **Two-tier symmetry:** Projects may keep a gitignored `.agents/wiki/` linked from `projects/<slug>.md`. Never modify tracked or `legacy-frozen` `.agents/` trees.
+A project may keep a gitignored `.agents/wiki/`, linked from `projects/<slug>.md`: read another project's on demand, never modify it. A project documented in an external authority gets a pointer, not a mirror.
 
-## Page Frontmatter
+## Page Format
 
-Every non-root compiled page MUST start with flat YAML frontmatter:
+Every page below the root starts with flat YAML frontmatter:
 
 ```yaml
 ---
@@ -30,14 +27,20 @@ confidence: high | medium | low
 ---
 ```
 
-- `related:` MUST be a YAML list of compiled page slugs (never `[[...]]` inside YAML).
-- In prose, link compiled pages with `[[slug]]` and raw files with `[[raw/path/to/file]]` (never bare `[[raw-slug]]`).
+- `related:` is a YAML list of page slugs, never `[[...]]`; Obsidian properties (`title`, `aliases`, `cssclasses`) do not replace schema fields.
+- Link pages as `[[slug]]` and raw files as `[[raw/path/to/file]]`; a bare `[[slug]]` must match exactly one page, never a raw file name.
+- Cite every factual claim (`[ref: path:L42]`, `[ref: owner/repo#123]`, `[ref: session YYYY-MM-DD]`, or `[unverified]`) and end with `## References` and `## Related`.
+- A `projects/` page has a line `- Path: ` plus the absolute path in backticks, nothing else: the linter uses it to flag pages older than the repository.
 
-## Writing Rules & Workflows
+## Governance
 
-- **Current-State-Only:** Update truth in place; put history in `log.md` (`## [YYYY-MM-DD] op | Title`, newest-first).
-- **Pointer-Over-Copy:** Cite canonical sources (`[ref: path:L42]`, `[ref: raw/docs/spec.md]`, `[ref: session YYYY-MM-DD]`) instead of pasting volatile files.
-- **Promotion & Human Gate:** Keep findings project-local until validated across **2+ projects**, then promote to global `domain/` or `patterns/` with user approval. Ask before creating or restructuring pages unless requested.
-- **Ingest:** Read `raw/` → update `sources/<slug>.md` and affected pages → update `index.md` → prepend `log.md`.
-- **Query:** Read `index.md` → load only relevant pages → cite `[[wikilink]]`s.
-- **Lint:** Run `python3 ~/.agents/scripts/wiki-lint.py` after substantial edits; confirm **0 errors, 0 warnings** and untouched `raw/`.
+1. **Current state only.** Update truth in place; history goes to `log.md`, never into `## Previous State` sections or changelogs.
+2. **Pointer over copy.** Each fact lives on one page: link to it, and cite volatile material (configs, commit SHAs, external docs) instead of mirroring it.
+3. **Human gate.** Ask before creating, retiring, or restructuring pages unless the request covers it; prefer updating a page to adding an overlapping one. Promote a project-local finding to `domain/` or `patterns/` only after it held in 2+ projects (name them) and the human approved.
+4. **Lint gate.** After every edit, run `python3 ~/.agents/scripts/wiki-lint.py` until 0 errors and 0 warnings. Commit by staging the changed paths, never `git add -A`.
+
+## Workflows
+
+- **Read:** `index.md`, then only the matching pages (for a project: `projects/<slug>.md`, then its local wiki or external docs); `log.md` only when recency matters. Answer with `[[wikilinks]]`.
+- **Ingest:** file the source under `raw/`, write `sources/<slug>.md`, update every page it changes, refresh `index.md`, log, lint.
+- **Log:** prepend `## [YYYY-MM-DD] op | Short title` under the header of `log.md`, then the scope or source, the pages created, updated, or retired, and the resulting state; never rewrite older entries. `op`: `ingest`, `update`, `query`, `lint`, `retire`, `refactor`.

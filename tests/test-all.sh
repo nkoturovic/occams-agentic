@@ -437,13 +437,15 @@ def test_prompts() -> None:
     assert not (ah / ".occams-agentic/backups").exists()  # identical file upgrade creates no backup
     assert list((home / ".claude").iterdir()) == []  # Firewall A: ~/.claude untouched
 
-    # --force backs up & replaces customized files; even with --claude, zero prompts ever written into ~/.claude/
+    # --force backs up & replaces customized files; opt-in --claude wires CLAUDE.md, commands/*.md, and per-skill links
     bs(src, home, ah, "--force", "--claude", "--no-wiki")
     assert pi_notes.is_symlink() and os.path.realpath(pi_notes) == str(ah / "prompts/notes.md")
     assert ox_wiki.is_file() and not ox_wiki.is_symlink() and ox_wiki.read_text() == wiki_v1
     assert any("custom pi notes" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/pi-prompts-notes.md"))
     assert any("custom octet wiki" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/octet-prompts-wiki.md"))
-    assert [p.name for p in (home / ".claude").iterdir()] == ["CLAUDE.md"]
+    assert sorted(p.name for p in (home / ".claude").iterdir()) == ["CLAUDE.md", "commands", "skills"]
+    assert os.path.realpath(home / ".claude/commands/notes.md") == str(ah / "prompts/notes.md")
+    assert os.path.realpath(home / ".claude/skills/alpha") == str(ah / "skills/alpha")
 
     # Idempotent re-run: zero installs, updates, backups, warnings
     snap_home = snapshot(home, skip_manifest=True)
@@ -557,6 +559,27 @@ def test_harness_registry() -> None:
     _, src3, home3, ah3 = new_case("unwire-keep"); (home3 / ".codex").mkdir()  # --no-harness leaves harness directories alone
     bs(src3, home3, ah3, "--no-wiki"); bs(src3, home3, ah3, "--uninstall", "--no-harness")
     assert (home3 / ".codex/AGENTS.md").is_symlink() and not (ah3 / "AGENTS.md").exists()
+    # Opt-in Claude Code (--claude): wires CLAUDE.md, commands/*.md, and per-skill links without touching existing-skill;
+    # --uninstall removes only links into AGENTS_HOME (even without --claude) while preserving unmanaged skills & commands
+    _, src_c, home_c, ah_c = new_case("claude-optin")
+    (src_c / "prompts").mkdir(); (src_c / "prompts/notes.md").write_text("---\ndescription: n\n---\nbody\n")
+    cl = home_c / ".claude"
+    (cl / "skills/existing-skill").mkdir(parents=True); (cl / "skills/existing-skill/SKILL.md").write_text("existing\n")
+    (cl / "commands").mkdir(parents=True); (cl / "commands/custom.md").write_text("custom\n")
+    bs(src_c, home_c, ah_c, "--no-wiki")
+    assert not (cl / "CLAUDE.md").exists() and not (cl / "commands/notes.md").exists()
+    assert sorted(p.name for p in (cl / "skills").iterdir()) == ["existing-skill"]
+    bs(src_c, home_c, ah_c, "--claude", "--no-wiki")
+    assert (cl / "CLAUDE.md").is_symlink() and os.path.realpath(cl / "CLAUDE.md") == str(ah_c / "AGENTS.md")
+    assert (cl / "commands/notes.md").is_symlink() and os.path.realpath(cl / "commands/notes.md") == str(ah_c / "prompts/notes.md")
+    assert sorted(p.name for p in (cl / "skills").iterdir()) == ["alpha", "beta", "existing-skill"]
+    assert all((cl / "skills" / s).is_symlink() and os.path.realpath(cl / "skills" / s) == str(ah_c / "skills" / s) for s in ("alpha", "beta"))
+    assert not (cl / "skills/existing-skill").is_symlink() and (cl / "skills/existing-skill/SKILL.md").read_text() == "existing\n"
+    assert (cl / "commands/custom.md").read_text() == "custom\n"
+    assert "REMOVE: link" in bs(src_c, home_c, ah_c, "--uninstall", "--claude", "--dry-run")
+    bs(src_c, home_c, ah_c, "--uninstall")
+    assert not any(os.path.lexists(p) for p in (cl / "CLAUDE.md", cl / "commands/notes.md", cl / "skills/alpha", cl / "skills/beta"))
+    assert (cl / "skills/existing-skill/SKILL.md").read_text() == "existing\n" and (cl / "commands/custom.md").read_text() == "custom\n"
     # A broken registry stops the run before anything is written; --no-harness never reads it
     with (src / "AGENTS.md").open("a") as fh: fh.write("pending change\n")
     for bad in ({"x": {"dir": "../escape"}}, {"x": {"dir": "/abs"}}, {"x": {"dir": ".x", "instructions": "a/b"}}, {"x": {"dir": ".x", "bogus": 1}},
@@ -1789,7 +1812,7 @@ def test_skill_bundles() -> None:
         for p in [sk / "SKILL.md", *(sk / "scripts" / t for t in bundled)]:  # nothing may reach outside the skill directory
             body = p.read_text(encoding="utf-8")
             for banned in ("~/.agents", "agents_home", "$home/.agents", "bootstrap.sh", "../", "occams"):  # generic skills name no framework
-                assert banned not in body.lower() or sk.name not in MEDIA_SKILLS, f"{p} depends on {banned!r}"
+                assert banned not in body.lower(), f"{p} depends on {banned!r}"
     assert {t: sorted(p.parent.parent.name for p in ps) for t, ps in by_name.items()} == {
         "transcribe": ["audio-analysis", "take-notes", "translate-media"], "media.py": ["take-notes", "translate-media", "video-analysis"],
         "subs.py": ["translate-media"]}
@@ -1884,7 +1907,7 @@ def test_real_repo_install() -> None:
 
 def test_repo_hygiene() -> None:
     assert sorted(p.name for p in (REPO / "scripts").iterdir()) == ["project-init.py", "wiki-lint.py"]  # media tools live in their skills
-    assert sorted(p.name for p in SKILLS.iterdir()) == ["audio-analysis", "t3-team", "take-notes", "translate-media", "video-analysis"]
+    assert sorted(p.name for p in SKILLS.iterdir()) == ["audio-analysis", "take-notes", "translate-media", "video-analysis"]
     for pname in ("notes.md", "wiki.md", "remember.md", "wiki-lint.md"):
         assert (REPO / "prompts" / pname).is_file(), pname
     for pf in sorted((REPO / "prompts").glob("*.md")):
@@ -1899,7 +1922,7 @@ def test_repo_hygiene() -> None:
         assert keys[:2] == ["name", "description"] and set(keys) <= {"name", "description", "compatibility"}, (sm, keys)
         assert re.search(rf"^name:\s*{re.escape(sk_dir.name)}\s*$", fm.group(1), re.M), sm
         desc = " ".join(re.search(r"^description:(.*?)(?=^[A-Za-z_-]+:|\Z)", fm.group(1), re.S | re.M).group(1).replace(">", "", 1).split())  # type: ignore[union-attr]
-        assert "Use when" in desc and "Do not use" in desc and len(desc) <= (200 if sk_dir.name in MEDIA_SKILLS else 1024), (sm, len(desc))
+        assert "Use when" in desc and "Do not use" in desc and len(desc) <= 200, (sm, len(desc))
         assert len(txt.splitlines()) <= 160, f"{sm} exceeds the 160-line skill budget"
     routes = {"audio-analysis": ("video-analysis", "take-notes", "translate-media"), "video-analysis": ("audio-analysis", "take-notes"),
               "take-notes": ("audio-analysis", "video-analysis"), "translate-media": ("audio-analysis", "take-notes")}

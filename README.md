@@ -29,7 +29,7 @@ Needs `bash` and `python3` 3.9 or later, with no packages to install. The media 
 
 ## What gets installed
 
-22 managed files installed to `~/.agents/`, plus a wiki that is created once and never overwritten:
+21 managed files installed to `~/.agents/`, plus a wiki that is created once and never overwritten:
 
 | Path | Contents |
 |---|---|
@@ -61,7 +61,6 @@ The other skills do one part of that job on their own, or extend it:
 | `audio-analysis` | a transcript or subtitles | SRT, VTT, TXT, or JSON from local Whisper |
 | `video-analysis` | what a video shows, or when | answers read from the frames: slides, on-screen text, UI flows, errors |
 | `translate-media` | a recording in another language | translated subtitles on the original timings; optionally a voice-over |
-| `t3-team` | a multi-model agent team in T3 Code | rosters across model families, review by a non-author |
 
 ### Standalone
 
