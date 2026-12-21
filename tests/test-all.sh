@@ -637,7 +637,39 @@ def test_project_init() -> None:
     r_trk = run(pi + ["--project-path", str(trk)], env=env)
     assert r_trk.returncode != 0 and "git-tracked" in r_trk.stderr and not (trk / "AGENTS.md").exists()
     assert run(pi + ["--project-path", str(trk), "--no-local", "--quiet"], env=env).returncode == 0
-    ok("project-init.py: guards, legacy-frozen & git-tracked refusal, --dry-run, --no-local, dedup, wiki-lint 0/0")
+    # --name escaping & control-char rejection
+    qproj = case / "quoted-app"; qproj.mkdir()
+    assert run(pi + ["--project-path", str(qproj), "--name", 'Quoted "App"', "--no-local", "--quiet"], env=env).returncode == 0
+    assert 'summary: "Working memory for Quoted \\"App\\""' in (ah / "wiki/projects/quoted-app.md").read_text()
+    assert run(pi + ["--project-path", str(qproj), "--name", "Bad\nName", "--no-local"], env=env).returncode != 0
+    assert run(pi + ["--project-path", str(qproj), "--name", "   ", "--no-local"], env=env).returncode != 0
+    # update_index(): exact `## Projects` heading only (ignore `### Projects` / `## Projects Archive`) & preserve earlier `(none yet)`
+    idx_case = case / "idx-case"; idx_ah = idx_case / ".agents"; idx_proj = idx_case / "idx-proj"; idx_proj.mkdir(parents=True)
+    (idx_ah / "wiki").mkdir(parents=True)
+    (idx_ah / "wiki/index.md").write_text("# Index\n\n## Overview\n(none yet)\n\n### Projects\n- note\n\n## Projects Archive\n- [[old]]\n\n## Projects\n(none yet)\n\n## Concepts\n- [[c]]\n")
+    env_idx = clean_env(HOME=str(home), AGENTS_HOME=str(idx_ah))
+    assert run(pi + ["--project-path", str(idx_proj), "--no-local", "--quiet"], env=env_idx).returncode == 0
+    idx_txt = (idx_ah / "wiki/index.md").read_text()
+    assert "## Overview\n(none yet)\n" in idx_txt and "## Projects\n- [[idx-proj]] — idx-proj\n\n## Concepts\n" in idx_txt
+    assert "### Projects\n- note\n" in idx_txt and "## Projects Archive\n- [[old]]\n" in idx_txt
+    # Symlink / non-dir / dangling-symlink refusal with zero partial mutation to global wiki
+    ext_dir = case / "ext-target"; ext_dir.mkdir(); dangling_tgt = case / "never-created.txt"
+    for cname, setup in (
+        ("sym-agents", lambda d: os.symlink(ext_dir, d / ".agents")),
+        ("file-agents", lambda d: (d / ".agents").write_text("not a dir\n")),
+        ("dangling-md", lambda d: os.symlink(dangling_tgt, d / "AGENTS.md")),
+        ("sym-gi", lambda d: (run(["git", "-C", str(d), "init", "--quiet"]), os.symlink(dangling_tgt, d / ".gitignore"))),
+    ):
+        bp = case / cname; bp.mkdir(); setup(bp)
+        assert run(pi + ["--project-path", str(bp)], env=env).returncode != 0, cname
+        assert not (ah / f"wiki/projects/{cname}.md").exists() and not dangling_tgt.exists(), cname
+    assert list(ext_dir.iterdir()) == []
+    dangling_page = ah / "wiki/projects/dangling-page.md"
+    os.symlink(dangling_tgt, dangling_page)
+    dp_proj = case / "dangling-page"; dp_proj.mkdir()
+    assert run(pi + ["--project-path", str(dp_proj), "--no-local"], env=env).returncode != 0 and not dangling_tgt.exists()
+    dangling_page.unlink()
+    ok("project-init.py: guards, legacy-frozen & git-tracked refusal, --dry-run, --no-local, dedup, escaping, index regex, symlink refusal, wiki-lint 0/0")
 
 
 def test_wiki_lint() -> None:
@@ -650,15 +682,19 @@ def test_wiki_lint() -> None:
     (wl / "log.md").write_text("# Log\n"); (wl / "overview.md").write_text("# Overview\n")
     (wl / "index.md").write_text("# Index\n- [[overview]]\n- [[foo.v2]]\n- [[demo]]\n- [[raw/README]]\n- [[raw/articles/raw-doc]]\n- [[log]]\n")
     (wl / "concepts/foo.v2.md").write_text(
-        "---\nsummary: ok\ntype: concept\nrelated:\n  - overview\nsources: [raw/articles/raw-doc.md, https://example.com/raw/x, notes]\n"
-        "created: 2026-01-01\nupdated: 2026-06-20\n---\nSee [[overview]], [[raw/articles/raw-doc]], [[log]], `[[in]]`,\n```\n[[blk]]\n```\n"
+        "---\nsummary: \"C# ok\" # trailing comment\ntype: concept # note\nmeta:\n  type: bogus\nrelated:\n  - overview # item comment\nsources: [raw/articles/raw-doc.md, https://example.com/raw/x, notes] # src\n"
+        "created: 2026-01-01 # c\nupdated: 2026-06-20 # u\n---\nSee [[overview]], [[raw/articles/raw-doc]], [[log]], `[[in]]`, `` ``` ``,\n"
+        "```\n[[blk]]\n```\n````markdown\n```\n[[blk4]]\n```\n````\n~~~\n[[blktilde]]\n~~~\n"
     )
     (wl / "projects/demo.md").write_text(f"---\nsummary: d\ntype: project\ncreated: 2026-01-01\nupdated: 2026-06-20\n---\n- Path: `{repo}`\n## References\n")
     wl_cmd = [sys.executable, "-B", str(REPO / "scripts/wiki-lint.py")]
     clean = json.loads(run(wl_cmd + ["--wiki-dir", str(wl), "--json"]).stdout)
     assert clean["counts"]["error"] == 0 and clean["counts"]["warning"] == 0, clean
     (wl / "Clippings").mkdir(); (wl / "Untitled").mkdir(); (wl / "patterns").mkdir()
-    (wl / "concepts/bad.md").write_text("---\nsummary: b\ntype: bogus\n---\n[[raw-doc]] [[nope]]\n")
+    (wl / "concepts/bad.md").write_text("---\nsummary: b\ntype: bogus\n---\nUse `` ``` `` then [[raw-doc]] [[nope]]\n```\n[[blk-after]]\n```\n")
+    (wl / "concepts/empty-fm.md").write_text("---\n---\ntype: concept\ncreated: 2026-01-01\nupdated: 2026-06-20\n---\n[[overview]]\n")
+    os.symlink(wl / "concepts/no-such-target.md", wl / "concepts/dangling.md")
+    os.mkfifo(wl / "concepts/pipe.md")
     (wl / "projects/stale.md").write_text(f"---\nsummary: s\ntype: project\ncreated: 2026-01-01\nupdated: 2026-01-02\n---\n- Path: `{repo}`\n")
     (wl / "projects/gone.md").write_text("---\nsummary: g\ntype: project\ncreated: 2026-01-01\nupdated: 2026-06-20\n---\n- Path: `/nonexistent/xyz`\n")
     (wl / "concepts/bad-fm.md").write_text("---\nsummary: f\ntype: concept\nrelated: overview\ncreated: 2026-02-30\nupdated: YYYY-MM-DD\n---\n[[overview]]\n")
@@ -669,16 +705,20 @@ def test_wiki_lint() -> None:
     cats = {f["category"] for f in findings}
     msgs = "\n".join(f["message"] for f in findings)
     for req in ("unexpected-dir", "dead-link", "ambiguous-link", "orphan", "frontmatter", "frontmatter-type",
-                "frontmatter-date", "frontmatter-related", "broken-related-slug", "broken-source", "stale-project-page", "project-path"):
+                "frontmatter-date", "frontmatter-related", "broken-related-slug", "broken-source", "stale-project-page", "project-path", "non-regular-file"):
         assert req in cats, f"missing {req} in {cats}"
-    assert "[[raw-doc]]" in msgs and "Clippings/" in msgs and "[[in]]" not in msgs and "[[blk]]" not in msgs
+    assert "[[raw-doc]]" in msgs and "[[nope]]" in msgs and "Clippings/" in msgs
+    assert all(tok not in msgs for tok in ("[[in]]", "[[blk]]", "[[blk4]]", "[[blktilde]]", "[[blk-after]]"))
+    assert any("empty-fm.md" in f["message"] for f in findings if f["category"] == "frontmatter")
+    assert any("concepts/dangling.md" in f["message"] for f in findings if f["category"] == "non-regular-file")
+    assert any("concepts/pipe.md" in f["message"] for f in findings if f["category"] == "non-regular-file")
     assert any("raw/missing.md" in f["message"] for f in findings if f["category"] == "broken-source")
     assert not any("example.com" in f["message"] for f in findings if f["category"] == "broken-source")
     assert any("[[dup]]" in f["message"] for f in findings if f["category"] == "ambiguous-link")
     assert not any("[[patterns/dup]]" in f["message"] for f in findings if f["category"] == "ambiguous-link")
     r_err = run(wl_cmd + ["--wiki-dir", str(TMP / "no-wiki"), "--json"])
     assert r_err.returncode == 1 and "Missing index file" in r_err.stdout
-    ok("wiki-lint.py: dotted slugs, raw isolation, code-strip, all 12 warning checks, missing index error")
+    ok("wiki-lint.py: dotted slugs, raw isolation, code-strip, all 13 warning checks, missing index error")
 
 SKILLS = REPO / "skills"
 MEDIA_PY = SKILLS / "video-analysis/scripts/media.py"

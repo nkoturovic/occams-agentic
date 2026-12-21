@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,8 @@ EXPECTED_ROOT_DIRS = {"raw", "concepts", "entities", "projects", "domain", "patt
 SPECIAL_ROOT_FILES = {"log.md", "AGENTS.md"}
 ROOT_CONTENT_FILES = {"index.md", "overview.md"}
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
 
 
 @dataclass
@@ -38,31 +41,75 @@ def is_valid_iso_date(val: Any) -> bool:
 
 
 def strip_code(text: str) -> str:
-    return re.sub(r"`[^`\n]+`", "", re.sub(r"```.*?```", "", text, flags=re.DOTALL))
+    out: list[str] = []
+    fence_char, fence_len = "", 0
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        if fence_char:
+            stripped = line.lstrip(" ")
+            if len(line) - len(stripped) <= 3 and stripped.startswith(fence_char * fence_len):
+                if not stripped.lstrip(fence_char).strip(" \t"):
+                    fence_char, fence_len = "", 0
+            continue
+        if m := FENCE_OPEN_RE.match(line):
+            marker, info = m.group(1), m.group(2)
+            if marker[0] == "~" or "`" not in info:
+                fence_char, fence_len = marker[0], len(marker)
+                continue
+        out.append(INLINE_CODE_RE.sub("", line))
+    return "\n".join(out)
 
 
 def extract_wikilinks(text: str) -> list[str]:
     return [b for raw in re.findall(r"(?<!!)\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", text) if (b := raw.split("#", 1)[0].strip())]
 
 
+def strip_yaml_comment(s: str) -> str:
+    quote, escaped = "", False
+    for i, ch in enumerate(s):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if not quote:
+                quote = ch
+            elif quote == ch:
+                quote = ""
+        elif ch == "#" and not quote and (i == 0 or s[i - 1] in (" ", "\t")):
+            return s[:i].rstrip()
+    return s.rstrip()
+
+
 def parse_frontmatter(text: str) -> dict[str, Any]:
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
-    if not norm.startswith("---\n") or not (m := re.search(r"\n---(?:\n|\Z)", norm[4:])):
+    open_m = re.match(r"^---[ \t]*\n", norm)
+    if not open_m:
+        return {}
+    rest = norm[open_m.end() :]
+    close_m = re.search(r"(?:^|\n)---[ \t]*(?:\n|\Z)", rest)
+    if not close_m:
         return {}
     data: dict[str, Any] = {}
     list_key: str | None = None
-    for line in norm[4 : 4 + m.start()].splitlines():
+    for line in rest[: close_m.start()].splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
             continue
         if list_key is not None and re.match(r"^\s*-\s+", line):
             if isinstance(data[list_key], list):
-                data[list_key].append(re.sub(r"^\s*-\s+", "", line).strip().strip("\"'"))
+                item = strip_yaml_comment(re.sub(r"^\s*-\s+", "", line).strip()).strip("\"'")
+                data[list_key].append(item)
+            continue
+        if line[:1] in (" ", "\t"):
+            list_key = None
             continue
         list_key = None
         if ":" not in line:
             continue
-        k, v = (x.strip() for x in line.split(":", 1))
+        k, raw_v = line.split(":", 1)
+        k, v = k.strip(), strip_yaml_comment(raw_v.strip())
         if not v:
             data[k], list_key = [], k
         elif v.startswith("[") and v.endswith("]"):
@@ -73,14 +120,37 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
     return data
 
 
-def discover_pages(wiki_root: Path) -> list[Path]:
+def discover_pages(wiki_root: Path, findings: list[Finding] | None = None) -> list[Path]:
     pages: list[Path] = []
     for dp, dnames, fnames in os.walk(wiki_root, followlinks=False):
         rel = Path(dp).relative_to(wiki_root)
         dnames[:] = sorted(d for d in dnames if not d.startswith(".") and not (rel == Path(".") and d == "raw"))
         for fn in sorted(fnames):
             if fn.endswith(".md") and not fn.startswith("_") and not (rel == Path(".") and fn in SPECIAL_ROOT_FILES):
-                pages.append(Path(dp) / fn)
+                p = Path(dp) / fn
+                rel_s = p.relative_to(wiki_root).as_posix()
+                try:
+                    st = os.lstat(p)
+                except OSError as e:
+                    if findings is not None:
+                        findings.append(Finding("warning", "non-regular-file", f"Unreadable entry skipped ({e.strerror or e}): {rel_s}"))
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        tst = os.stat(p)
+                    except OSError:
+                        if findings is not None:
+                            findings.append(Finding("warning", "non-regular-file", f"Broken symlink skipped: {rel_s}"))
+                        continue
+                    if not stat.S_ISREG(tst.st_mode):
+                        if findings is not None:
+                            findings.append(Finding("warning", "non-regular-file", f"Symlink to non-regular file skipped: {rel_s}"))
+                        continue
+                elif not stat.S_ISREG(st.st_mode):
+                    if findings is not None:
+                        findings.append(Finding("warning", "non-regular-file", f"Non-regular file skipped: {rel_s}"))
+                    continue
+                pages.append(p)
     return sorted(pages)
 
 
@@ -124,7 +194,7 @@ def lint_wiki(wiki_root: Path) -> list[Finding]:
         if child.is_dir() and not child.name.startswith(".") and child.name not in EXPECTED_ROOT_DIRS:
             add("warning", "unexpected-dir", f"Unexpected vault root directory: {child.name}/")
 
-    pages = discover_pages(wiki_root)
+    pages = discover_pages(wiki_root, findings)
     aliases = build_aliases(wiki_root, pages)
     page_keys = {p: p.relative_to(wiki_root).as_posix().removesuffix(".md") for p in pages}
     texts = {p: p.read_text(encoding="utf-8", errors="ignore") for p in pages}

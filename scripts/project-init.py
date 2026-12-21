@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, datetime as dt, os, re, shutil, subprocess, sys
+import argparse, datetime as dt, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 
@@ -19,7 +19,7 @@ def resolve_agents_home() -> Path:
 def legacy_or_tracked_agents(project_path: Path) -> str | None:
     local = project_path / ".agents"
     for marker in ("legacy-frozen", ".legacy-frozen", "LEGACY-FROZEN"):
-        if (local / marker).exists(): return f"found .agents/{marker}"
+        if os.path.lexists(local / marker): return f"found .agents/{marker}"
     if ((project_path / ".git").exists() or local.exists()) and shutil.which("git"):
         try:
             res = subprocess.run(["git", "-C", str(project_path), "ls-files", "--", ".agents"], capture_output=True, text=True, timeout=5)
@@ -32,8 +32,9 @@ def legacy_or_tracked_agents(project_path: Path) -> str | None:
 def project_page_text(slug: str, name: str, path: Path, local: bool) -> str:
     today = dt.date.today().isoformat()
     local_line = f"- Local workspace: `{path}/.agents/`\n" if local else ""
+    summary = json.dumps(f"Working memory for {name}", ensure_ascii=False)
     return (
-        f'---\nsummary: "Working memory for {name}"\ntype: project\ntags: [{slug}, project-memory]\n'
+        f"---\nsummary: {summary}\ntype: project\ntags: [{slug}, project-memory]\n"
         f"sources: []\nrelated: []\ncreated: {today}\nupdated: {today}\nconfidence: medium\n---\n\n"
         f"# {name}\n\n- Path: `{path}`\n{local_line}- Purpose: [fill in]\n\n"
         f"## Current Context\n- Goals: [fill in]\n- Constraints: [fill in]\n\n## References\n- [ref: session {today}]\n"
@@ -44,10 +45,15 @@ def update_index(index_path: Path, slug: str, name: str, dry_run: bool) -> bool:
     text = index_path.read_text(encoding="utf-8") if index_path.exists() else "# Wiki Index\n\n## Projects\n"
     if re.search(rf"(?<!!)\[\[(?:projects/)?{re.escape(slug)}(?:\.md)?(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]", text):
         return False
-    if "## Projects" not in text: text = text.rstrip("\n") + "\n\n## Projects\n"
-    idx = text.index("## Projects") + len("## Projects")
+    m = re.search(r"^## Projects[ \t]*$", text, flags=re.MULTILINE)
+    if not m:
+        text = text.rstrip("\n") + "\n\n## Projects\n"
+        m = re.search(r"^## Projects[ \t]*$", text, flags=re.MULTILINE)
+        assert m is not None
+    idx = m.end()
     pos = len(text) if (nxt := text.find("\n## ", idx)) == -1 else nxt
-    before = re.sub(r"\n\((?:Add per-project pages|none yet)[^\n]*\)", "", text[:pos])
+    sec = re.sub(r"\n\((?:Add per-project pages|none yet)[^\n]*\)", "", text[idx:pos])
+    before = text[:idx] + sec
     if not before.endswith("\n"): before += "\n"
     if not dry_run:
         index_path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,6 +88,36 @@ def update_gitignore(project_path: Path, dry_run: bool) -> bool:
     return True
 
 
+def validate_targets(project_path: Path, wiki_root: Path, page: Path, local: bool) -> str | None:
+    if (wiki_root.is_symlink() and not wiki_root.exists()) or (wiki_root.exists() and not wiki_root.is_dir()):
+        return f"invalid wiki root: {wiki_root}"
+    if page.parent.is_symlink() or (page.parent.exists() and not page.parent.is_dir()):
+        return f"refusing to use symlink or non-directory: {page.parent}"
+    if page.is_symlink() and not page.exists():
+        return f"refusing to follow dangling symlink: {page}"
+    if page.exists() and not page.is_file():
+        return f"refusing to use non-regular file: {page}"
+    for wf in (wiki_root / "index.md", wiki_root / "log.md"):
+        if wf.is_symlink() or (wf.exists() and not wf.is_file()):
+            return f"refusing to write symlink or non-regular file: {wf}"
+    if local:
+        local_root = project_path / ".agents"
+        local_wiki = local_root / "wiki"
+        for d in (local_root, local_wiki, local_wiki / "raw", local_root / "repos", local_root / "scratch", local_root / "skills"):
+            if d.is_symlink() or (d.exists() and not d.is_dir()):
+                return f"refusing to use symlink or non-directory: {d}"
+        for fp in (project_path / "AGENTS.md", local_wiki / "index.md", local_wiki / "log.md"):
+            if fp.is_symlink() and not fp.exists():
+                return f"refusing to follow dangling symlink: {fp}"
+            if fp.exists() and not fp.is_file():
+                return f"refusing to use non-regular file: {fp}"
+        if (project_path / ".git").exists():
+            gi = project_path / ".gitignore"
+            if gi.is_symlink() or (gi.exists() and not gi.is_file()):
+                return f"refusing to write symlink or non-regular file: {gi}"
+    return None
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Initialize a project workspace and global wiki entry")
     p.add_argument("--project-path", default=str(Path.cwd()), help="Project directory (default: cwd)")
@@ -97,15 +133,21 @@ def main() -> int:
     agents_home = resolve_agents_home()
     if project_path in (Path("/"), Path.home().resolve(), agents_home):
         print(f"[ERROR] Refusing to initialize project at protected path: {project_path}", file=sys.stderr); return 1
+
+    raw_name = args.name if args.name is not None else project_path.name
+    if not raw_name.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_name):
+        print(f"[ERROR] Invalid project name (empty or contains control characters): {raw_name!r}", file=sys.stderr); return 1
+    name = raw_name.strip()
+    slug, wiki_root, actions = slugify(name), agents_home / "wiki", []
+    page = wiki_root / "projects" / f"{slug}.md"
+
+    if err := validate_targets(project_path, wiki_root, page, not args.no_local):
+        print(f"[ERROR] {err}", file=sys.stderr); return 1
     if not args.no_local and (reason := legacy_or_tracked_agents(project_path)):
         print(f"[ERROR] Refusing to modify tracked or legacy-frozen .agents/ in {project_path} ({reason}); use --no-local for global wiki only", file=sys.stderr)
         return 1
 
-    name = args.name or project_path.name
-    slug, wiki_root, actions = slugify(name), agents_home / "wiki", []
-    page = wiki_root / "projects" / f"{slug}.md"
-
-    if not page.exists():
+    if not os.path.lexists(page):
         actions.append(f"create global wiki page: {page}")
         if not args.dry_run:
             page.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +175,7 @@ def main() -> int:
             (local_wiki / "index.md", f"# {name} Local Wiki\n\nGlobal page: `~/.agents/wiki/projects/{slug}.md`\n\n## Notes\n"),
             (local_wiki / "log.md", f"# {name} Local Log\n\n"),
         ):
-            if not fp.exists():
+            if not os.path.lexists(fp):
                 actions.append(f"create: {fp}")
                 if not args.dry_run: fp.write_text(body, encoding="utf-8")
         if update_gitignore(project_path, args.dry_run):
