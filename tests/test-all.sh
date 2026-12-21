@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/test-all.sh — hermetic test suite for occams-agentic v2.2
+# tests/test-all.sh — hermetic test suite for occams-agentic
 # Fully hermetic: never touches real $HOME or ~/.agents/, zero external network calls.
 set -euo pipefail
 
@@ -2194,7 +2194,7 @@ def test_real_repo_install() -> None:
     for rel in bundled:  # installed byte-identical and executable
         assert sha256(ah / rel) == sha256(REPO / rel) == managed[rel] and stat.S_IMODE(os.stat(ah / rel).st_mode) == 0o755, rel
     # The README's managed-file count is the manifest's
-    m_count = re.search(r"^(\d+) managed files installed", (REPO / "README.md").read_text(encoding="utf-8"), re.M)
+    m_count = re.search(r"^(\d+) managed files", (REPO / "README.md").read_text(encoding="utf-8"), re.M)
     assert m_count and int(m_count.group(1)) == len(managed), (m_count and m_count.group(1), len(managed))
     # No installed file points at a pruned tool, and every managed ~/.agents/... path it names exists after install
     for rel in managed:
@@ -2222,6 +2222,7 @@ def test_repo_hygiene() -> None:
     for pf in sorted((REPO / "prompts").glob("*.md")):
         ptxt = pf.read_text(encoding="utf-8")
         assert re.match(r"\A---\ndescription: .+\n---\n", ptxt), f"prompt frontmatter must be description-only: {pf}"
+    loaded = len((REPO / "AGENTS.md").read_bytes())  # what every session pays for: the rules and one description per skill
     for sk_dir in sorted(SKILLS.iterdir()):
         sm = sk_dir / "SKILL.md"
         txt = sm.read_text(encoding="utf-8")
@@ -2235,8 +2236,10 @@ def test_repo_hygiene() -> None:
         desc = " ".join(re.sub(r"^\s*>-\s*", "", raw_desc).split())
         assert "Use when" in desc and "Do not use" in desc and len(desc) <= 200 and not desc.endswith("\n"), (sm, len(desc))
         assert len(txt.splitlines()) <= 160, f"{sm} exceeds the 160-line skill budget"
-    assert "[no speech]" in (SKILLS / "take-notes/SKILL.md").read_text(encoding="utf-8")
-    assert "re-read from disk" in (REPO / "prompts/notes.md").read_text(encoding="utf-8")
+        loaded += len(desc)
+    assert loaded <= 3200, f"AGENTS.md and the skill descriptions load into every session: {loaded} bytes, budget 3200"
+    notes_skill = (SKILLS / "take-notes/SKILL.md").read_text(encoding="utf-8")
+    assert "[no speech]" in notes_skill and "re-read it from disk" in notes_skill and "take-notes/SKILL.md" in (REPO / "prompts/notes.md").read_text(encoding="utf-8")
     routes = {"audio-analysis": ("video-analysis", "take-notes", "translate-media"), "video-analysis": ("audio-analysis", "take-notes"),
               "take-notes": ("audio-analysis", "video-analysis"), "translate-media": ("audio-analysis", "take-notes")}
     for name, others in routes.items():  # each media skill names its neighbours as the place for out-of-scope requests
@@ -2256,11 +2259,24 @@ def test_repo_hygiene() -> None:
                 assert not pat.search(content), f"{label} in {p}: {pat.search(content).group(0)}"  # type: ignore[union-attr]
             if p != REPO / "tests/test-all.sh":  # the suite itself names the old tools to prove they are pruned
                 assert not stale_tool.search(content), f"stale tool reference in {p}: {stale_tool.search(content).group(0)}"  # type: ignore[union-attr]
-    ok("repo hygiene: prompts & skills valid (frontmatter, triggers, 160-line budget), zero leaks/stale refs/__pycache__")
+    ok("repo hygiene: prompts & skills valid (frontmatter, triggers, 160-line and always-loaded budgets), zero leaks/stale refs/__pycache__")
+
+
+def test_readme() -> None:
+    """What the README says about the command line, the harnesses, the prompts, the skills, and its own links stays true."""
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    usage, setup = run(["bash", str(BOOTSTRAP), "--help"]).stdout, readme.split("\n## Skills\n")[0]
+    flags = set(re.findall(r"`(--[a-z-]+)", setup)) | set(re.findall(r"bootstrap\.sh (--[a-z-]+)", setup))
+    assert {"--with", "--dry-run", "--uninstall"} <= flags and all(flag in usage for flag in flags), flags
+    labels = [name for h in json.loads((REPO / "harnesses.json").read_text()).values() for name in h["label"].split("/")]
+    assert all(name in readme.split("\n## ")[0] for name in labels), labels
+    assert all(f"\n/{p.stem} " in readme for p in (REPO / "prompts").glob("*.md")) and all(f"\n| `{p.name}` |" in readme for p in SKILLS.iterdir())
+    assert all((REPO / target).exists() for target in re.findall(r"\]\((?![a-z]+:|#)([^)\s]+)\)", readme))
+    ok("README: installer flags, harness names, prompts, skills, and relative links match the repository")
 
 
 def main() -> int:
-    print(f"occams-agentic v2.2 hermetic tests — sandbox: {TMP}")
+    print(f"occams-agentic {(REPO / 'VERSION').read_text().strip()} hermetic tests — sandbox: {TMP}")
     try:
         test_bootstrap()
         test_prompts()
@@ -2281,6 +2297,7 @@ def main() -> int:
         test_obsidian_definition()
         test_real_repo_install()
         test_repo_hygiene()
+        test_readme()
         print(f"\nALL {CASES} CASES PASSED")
         return 0
     finally:

@@ -1,5 +1,5 @@
 ---
-description: Summarise what the global wiki knows about this project, or a named one. Read-only; /remember writes.
+description: Summarise what the global wiki knows about this project, or a named one (read-only)
 ---
 Summarise what the wiki knows about this project, or the one named below. Read-only.
 
