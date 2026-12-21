@@ -40,12 +40,27 @@ def unwritable(ch: str) -> bool:
     return unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp")
 
 
+def squared(path: str) -> str:
+    """Absolute and free of `//`, `/./`, `/../`, and a trailing slash, links left as they are. (normpath alone keeps a leading `//`.)"""
+    return re.sub(r"^/+", "/", os.path.abspath(path))
+
+
+def behind_symlink(given: str, home: str) -> bool:
+    """Whether given, a squared path, is a symlink or passes through one that lies below $HOME; links above $HOME (/home, /var)
+    are the system's. Where a component lies is asked of the file system, so no other spelling of $HOME hides it."""
+    cur = os.sep
+    for part in given.strip(os.sep).split(os.sep):
+        below = bool(home) and (os.path.realpath(cur) + os.sep).startswith(os.path.realpath(home).rstrip(os.sep) + os.sep)
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) and (below or cur == given): return True
+    return False
+
+
 def resolve_agents_home() -> tuple[Path, str | None]:
-    """(AGENTS_HOME, what is wrong with it). As in bootstrap.sh, it must not be a symlink or be reached through one below $HOME."""
+    """(AGENTS_HOME, what is wrong with it). The rule is bootstrap.sh's: not a symlink, nor reached through one below $HOME."""
     raw = os.path.expanduser(os.environ.get("AGENTS_HOME") or str(Path.home() / ".agents"))
-    given, real, home = os.path.abspath(raw), os.path.realpath(raw), str(Path.home())
-    linked = os.path.islink(given) or real != os.path.realpath(given) or any(
-        given.startswith(b + os.sep) and real != os.path.realpath(b) + given[len(b):] for b in {os.path.abspath(home), os.path.realpath(home)})
+    given, real = squared(raw), os.path.realpath(raw)
+    linked = behind_symlink(given, str(Path.home())) or real != os.path.realpath(given)
     return Path(real), f"AGENTS_HOME ({given}) is a symlink or is reached through one: refusing to follow it to {real}" if linked else None
 
 
@@ -219,10 +234,11 @@ def main() -> int:
     try:
         if own := own_page(page, project_path):
             slug, page = own.name.removesuffix(".md"), own
-        elif page.exists() and (owner := recorded_path(page)):
-            print(f"[ERROR] projects/{slug}.md already describes {owner}, not {project_path}. If this is that project, moved, correct the page's Path line; "
-                  "if not, pass --name to give this project its own page", file=sys.stderr); return 1
-        elif not page.exists() and (other := name_taken(wiki_root, slug)):
+        elif page.exists():
+            owner = recorded_path(page)
+            print(f"[ERROR] projects/{slug}.md " + (f"already describes {owner}, not {project_path}" if owner else "does not say which project it describes")
+                  + f". If it is this one, make its Path line read: - Path: `{project_path}`\n        If not, pass --name to give this project its own page", file=sys.stderr); return 1
+        elif (other := name_taken(wiki_root, slug)):
             print(f"[ERROR] [[{slug}]] would match both projects/{slug}.md and {other}; pass --name to give this project's page another name", file=sys.stderr); return 1
     except OSError as e:
         print(f"[ERROR] Cannot read the wiki: {e}", file=sys.stderr); return 1

@@ -13,7 +13,6 @@ from pathlib import Path
 BACKUP_KEEP, TMP_PREFIX = 5, ".occams-bootstrap-tmp"
 GEN_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?$")
 HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-WIRED_RE = re.compile(r"^(?:link|copy):(?:AGENTS\.md|(?:prompts|skills)/[^/]+)$")
 SECTION_ROOTS = ("skills", "scripts", "conventions", "prompts", ".occams-agentic", ".occams-agentic/backups")
 
 
@@ -48,6 +47,11 @@ def lstat_mode(p: Path) -> tuple[str, os.stat_result | None]:
     return "other", st
 
 
+def squared(path: str) -> str:
+    """Absolute and free of `//`, `/./`, `/../`, and a trailing slash, links left as they are. (normpath alone keeps a leading `//`.)"""
+    return re.sub(r"^/+", "/", os.path.abspath(path))
+
+
 def plain_path(k: str) -> bool:
     return all(0x20 <= ord(c) <= 0x7E for c in k) and not any(p in ("", ".", "..") for p in k.split("/"))
 
@@ -55,6 +59,15 @@ def plain_path(k: str) -> bool:
 def valid_key(k: str) -> bool:
     parts = k.split("/")
     return plain_path(k) and (k == "AGENTS.md" or (parts[0] in ("scripts", "conventions", "prompts") and len(parts) == 2) or (parts[0] == "skills" and len(parts) >= 3))
+
+
+def valid_wiring(path: str, made: object) -> bool:
+    """One record of the manifest's "wired": exactly what wire_harnesses() writes. The path may hold any letter a home directory can."""
+    if not isinstance(made, str) or path != squared(path) or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in path): return False
+    kind, _, rel = made.partition(":")
+    if not plain_path(rel) or kind not in ("link", "copy"): return False
+    folder, _, name = rel.rpartition("/")
+    return rel == "AGENTS.md" or name == path.rpartition("/")[2] and (folder == "prompts" and name.endswith(".md") or (kind, folder) == ("link", "skills"))
 
 
 def symlink_ancestor(root: Path, rel: str) -> str | None:
@@ -67,7 +80,7 @@ def symlink_ancestor(root: Path, rel: str) -> str | None:
 
 
 def read_manifest(path: Path) -> tuple[str, str, dict[str, str], dict[str, str]]:
-    """(state, installed, managed: file -> hash, wired: path below $HOME -> "link:" or "copy:" and the managed file or skill
+    """(state, installed, managed: file -> hash, wired: harness path -> "link:" or "copy:" and the managed file or skill
     bootstrap placed there). A manifest without "wired" is older than the record: nothing in a harness is known to be ours."""
     kind, _ = lstat_mode(path)
     if kind == "missing": return "missing", "", {}, {}
@@ -91,7 +104,7 @@ def read_manifest(path: Path) -> tuple[str, str, dict[str, str], dict[str, str]]
             return "corrupt", "", {}, {}
         parsed[k] = v
     for k, v in wired.items():
-        if not (isinstance(v, str) and WIRED_RE.fullmatch(v) and "/" in k and plain_path(k)):
+        if not valid_wiring(k, v):
             print(f"NOTICE: manifest contains an illegal wired entry ({k!r}) — treating the manifest as corrupt", file=sys.stderr)
             return "corrupt", "", {}, {}
     return "ok", inst, parsed, wired
@@ -123,16 +136,22 @@ def load_harnesses(*sources: Path) -> dict[str, dict]:
 
 
 def behind_symlink(given: str, home: str) -> bool:
-    """Whether given is a symlink, or reached through one below $HOME; links above $HOME (/home, /var) are the system's."""
-    bases = {os.path.abspath(home), os.path.realpath(home)} if home else ()
-    return os.path.islink(given) or any(is_within(given, b) and os.path.realpath(given) != os.path.realpath(b) + given[len(b):] for b in bases)
+    """Whether given, a squared path, is a symlink or passes through one that lies below $HOME; links above $HOME (/home, /var)
+    are the system's. Where a component lies is asked of the file system, so no other spelling of $HOME hides it."""
+    cur = os.sep
+    for part in given.strip(os.sep).split(os.sep):
+        below = bool(home) and is_within(os.path.realpath(cur), os.path.realpath(home))
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) and (below or cur == given): return True
+    return False
 
 
 def resolve_home(repo_root: str) -> tuple[Path, Path, Path, Path]:
     home = os.environ.get("HOME", "")
     raw = os.environ.get("AGENTS_HOME") or (os.path.join(home, ".agents") if home else "")
     if not raw: die("AGENTS_HOME is empty")
-    ah_s = os.path.realpath(os.path.expanduser(raw))
+    given = squared(os.path.expanduser(raw))
+    ah_s = os.path.realpath(given)
     if ah_s == os.sep: die("AGENTS_HOME must not be /")
     if home and ah_s == os.path.realpath(home): die("AGENTS_HOME must not be your home directory")
     if ah_s == repo_root: die(f"AGENTS_HOME must not equal the source repo ({repo_root})")
@@ -141,8 +160,7 @@ def resolve_home(repo_root: str) -> tuple[Path, Path, Path, Path]:
         if is_within(ss, ms) or is_within(ms, ss): die(f"managed {sec}/ overlaps source {sec}/ — refusing to run")
     md_s = os.path.join(ah_s, ".occams-agentic")
     if is_within(md_s, repo_root) or is_within(repo_root, md_s): die("internal state dir overlaps source repo — refusing to run")
-    given = os.path.abspath(os.path.expanduser(raw))
-    if behind_symlink(given, home) or ah_s != os.path.realpath(given):
+    if behind_symlink(given, home) or ah_s != os.path.realpath(os.path.expanduser(raw)):  # the latter: a `..` that steps out of a link
         die(f"AGENTS_HOME ({given}) is a symlink or is reached through one — refusing to follow it to {ah_s} (to install there, set AGENTS_HOME to that path)")
     ah = Path(ah_s)
     try:
@@ -171,7 +189,7 @@ def real_dir(base: Path, rel: str) -> Path | None:
 
 def wiring_home(ah: Path) -> Path | None:
     """$HOME when ah is its ~/.agents: harnesses are wired, and unwired, for that location only."""
-    home = os.path.expanduser(os.environ.get("HOME", ""))
+    home = os.environ.get("HOME", "") and squared(os.path.expanduser(os.environ["HOME"]))
     return Path(home) if home and str(ah) == os.path.realpath(os.path.join(home, ".agents")) else None
 
 
@@ -181,16 +199,31 @@ def leads_to(link: Path) -> str:
     return os.path.join(os.path.realpath(os.path.dirname(aim)), os.path.basename(aim))
 
 
+def hash_or_none(path: Path) -> str | None:
+    try: return sha256_file(path)
+    except OSError: return None
+
+
+def wiring_key(home: Path, dest: Path) -> str:
+    """The path the manifest records for dest: the same one whichever way $HOME is spelled."""
+    return os.path.join(os.path.realpath(home), dest.relative_to(home))
+
+
 def ours(ah: Path, wired: dict[str, str], managed: dict[str, str]) -> dict[str, tuple[str, str, Path]]:
     """path -> (kind, managed file or skill, dest) for each harness entry the manifest records and nobody has changed since:
-    a link that still leads there, a copy still identical to the managed file."""
+    a link with the very text bootstrap wrote, a copy still identical to the managed file. What cannot be checked is not ours."""
     home, out = wiring_home(ah), {}
     for path, made in sorted(wired.items()) if home else ():
-        (kind, rel), (parent, _, name) = made.split(":", 1), path.rpartition("/")
-        if not (folder := real_dir(home, parent)): continue
-        dest, now = folder / name, lstat_mode(folder / name)[0]
-        if (kind == now == "link" and leads_to(dest) == str(ah / rel)) or (kind == "copy" and now == "reg" and sha256_file(dest) == managed.get(rel)):
-            out[path] = (kind, rel, dest)
+        kind, _, rel = made.partition(":")
+        if not is_within(path, base := os.path.realpath(home)): continue
+        parent, _, name = os.path.relpath(path, base).rpartition("/")
+        try:
+            if not (folder := real_dir(home, parent)): continue
+            dest, now = folder / name, lstat_mode(folder / name)[0]
+            if (kind == now == "link" and os.readlink(dest) == str(ah / rel)) or (kind == "copy" and now == "reg" and sha256_file(dest) == managed.get(rel)):
+                out[path] = (kind, rel, dest)
+        except OSError:
+            continue
     return out
 
 
@@ -201,16 +234,19 @@ def unrecorded(harnesses: dict[str, dict], ah: Path, managed: dict[str, str], mi
     prompts = sorted(rel for rel in managed if re.fullmatch(r"prompts/[^/]+\.md", rel))
     skills = sorted({rel.split("/")[1] for rel in managed if re.fullmatch(r"skills/[^/]+/SKILL\.md", rel)})
     for h in harnesses.values() if home else ():
-        root = real_dir(home, h["dir"])
-        if not root: continue
-        pairs = [(root / h["instructions"], "AGENTS.md")] if "instructions" in h and "AGENTS.md" in managed else []
-        if "prompts" in h and (pdir := real_dir(root, h["prompts"])): pairs += [(pdir / Path(rel).name, rel) for rel in prompts]
-        if "skills" in h and (sdir := real_dir(root, h["skills"])): pairs += [(sdir / sk, f"skills/{sk}") for sk in skills]
-        for dest, rel in pairs:
-            kind = lstat_mode(dest)[0]
-            if dest.relative_to(home).as_posix() in mine: continue
-            if kind == "link" and leads_to(dest) == str(ah / rel): out[dest] = "link"
-            elif kind == "reg" and h.get("copy") and sha256_file(dest) == managed.get(rel): out[dest] = "copy"
+        try:
+            root = real_dir(home, h["dir"])
+            if not root: continue
+            pairs = [(root / h["instructions"], "AGENTS.md")] if "instructions" in h and "AGENTS.md" in managed else []
+            if "prompts" in h and (pdir := real_dir(root, h["prompts"])): pairs += [(pdir / Path(rel).name, rel) for rel in prompts]
+            if "skills" in h and (sdir := real_dir(root, h["skills"])): pairs += [(sdir / sk, f"skills/{sk}") for sk in skills]
+            for dest, rel in pairs:
+                kind = lstat_mode(dest)[0]
+                if wiring_key(home, dest) in mine: continue
+                if kind == "link" and leads_to(dest) == str(ah / rel): out[dest] = "link"
+                elif kind == "reg" and h.get("copy") and hash_or_none(dest) == managed.get(rel): out[dest] = "copy"
+        except OSError:
+            continue  # a directory we may not look into
     return [(kind, dest) for dest, kind in out.items()]
 
 
@@ -465,7 +501,10 @@ class Bootstrap:
             self.c["prunes"] += 1
         for path, (kind, dest) in wiring.items():  # what bootstrap placed in harness directories for the dropped files
             print(f"PRUNE: harness {kind} {dest}")
-            if not self.args.dry_run: dest.unlink(missing_ok=True)
+            try:
+                if not self.args.dry_run: dest.unlink(missing_ok=True)
+            except OSError as e:
+                self.warn(f"could not remove {dest}: {e}"); continue
             self.wired.pop(path)
             self.c["prunes"] += 1
         for kind, dest in strangers: print(keep_line(kind, dest))
@@ -479,16 +518,15 @@ class Bootstrap:
     def wire_harnesses(self) -> None:
         home_s = os.environ.get("HOME", "")
         if self.args.no_harness or not home_s: return
-        home = Path(os.path.expanduser(home_s))
-        if not wiring_home(self.ah):
-            print(f"  skipping harness wiring (custom AGENTS_HOME != {home / '.agents'})"); return
+        if not (home := wiring_home(self.ah)):
+            print(f"  skipping harness wiring (custom AGENTS_HOME != {Path(os.path.expanduser(home_s)) / '.agents'})"); return
         shown = False
         def header() -> None:
             nonlocal shown
             if not shown: print("\n=== Wiring installed harnesses ==="); shown = True
 
         def record(kind: str, dest: Path, rel: Path) -> None:  # only for what this run writes: a SKIP claims nothing
-            self.wired[dest.relative_to(home).as_posix()] = f"{kind}:{rel.as_posix()}"
+            self.wired[wiring_key(home, dest)] = f"{kind}:{rel.as_posix()}"
 
         def atomic_symlink(target: Path, dest: Path) -> None:
             tmp = dest.parent / f"{TMP_PREFIX}.link.{os.urandom(6).hex()}"
@@ -506,7 +544,7 @@ class Bootstrap:
                 self.c["installs"] += 1; record("link", dest, target.relative_to(self.ah))
             elif dk == "link" and str(target) in (leads_to(dest), os.path.realpath(dest)):
                 print(f"SKIP: {label} ({dest} already linked)"); self.c["skips"] += 1
-            elif dk == "reg" and sha256_file(dest) == shash:
+            elif dk == "reg" and hash_or_none(dest) == shash:
                 print(f"UPDATE: {label} ({dest} -> {target}, replacing identical file)")
                 if not self.args.dry_run: atomic_symlink(target, dest)
                 self.c["updates"] += 1; record("link", dest, target.relative_to(self.ah))
@@ -531,7 +569,7 @@ class Bootstrap:
                 if not self.args.dry_run: self.write_atomic(src, dest)
                 self.c["updates"] += 1; record("copy", dest, src.relative_to(self.repo))
             elif dk == "reg":
-                dhash = sha256_file(dest)
+                dhash = hash_or_none(dest)
                 if dhash == shash:
                     print(f"SKIP: {label} ({dest}, identical)"); self.c["skips"] += 1
                 elif (old_hash is not None and dhash == old_hash) or self.args.force:
@@ -541,14 +579,14 @@ class Bootstrap:
                     if not self.args.dry_run: self.write_atomic(src, dest)
                     self.c["updates"] += 1
                 else:
-                    self.warn(f"{dest}: customized regular file — skipped (use --force to back up and overwrite)")
+                    self.warn(f"{dest}: {'customized' if dhash else 'unreadable'} regular file — skipped (use --force to back up and overwrite)")
             else:
                 self.warn(f"{dest}: directory or special file — skipped")
 
         prompts = [rel for rel in sorted(self.new_managed) if rel.startswith("prompts/") and rel.endswith(".md")]
         skills = [sk for sk in self.shipped_skills if f"skills/{sk}/SKILL.md" in self.new_managed]
-        for name, h in self.harnesses.items():
-            if h.get("opt_in") and name not in self.opted: continue
+        def wire(name: str, h: dict) -> None:
+            if h.get("opt_in") and name not in self.opted: return
             label, root, kind = h.get("label") or name, home, "dir"
             for part in h["dir"].split("/"):  # every component must be a real directory: never follow a link out of $HOME
                 root = root / part
@@ -556,9 +594,9 @@ class Bootstrap:
                 if kind != "dir": break
             if kind == "missing":  # harness not installed: never create its directory
                 if name in self.opted: self.warn(f"{label}: {root} does not exist — nothing wired")
-                continue
+                return
             header()
-            if kind != "dir": self.warn(f"{label}: {root} is not a real directory — skipped"); continue
+            if kind != "dir": self.warn(f"{label}: {root} is not a real directory — skipped"); return
             copy = bool(h.get("copy"))  # e.g. Octet opens its files with O_NOFOLLOW: regular files, never symlinks
             if "instructions" in h and "AGENTS.md" in self.new_managed:
                 dest, shash, bkey = root / h["instructions"], self.new_managed["AGENTS.md"], f"{name}/instructions/{h['instructions']}"
@@ -591,6 +629,10 @@ class Bootstrap:
                             print(f"SKIP: {label} skill ({dest} already linked)"); self.c["skips"] += 1
                         else:
                             self.warn(f"{dest}: exists and is not a link to {target} — skipped")
+
+        for name, h in self.harnesses.items():
+            try: wire(name, h)
+            except OSError as e: self.warn(f"{h.get('label') or name}: {e} — the rest of this harness is skipped")
 
     def bootstrap_wiki(self) -> None:
         if self.args.no_wiki: return
@@ -651,7 +693,7 @@ class Bootstrap:
         try:
             self.cleanup_litter()
             state, self.old_installed, self.old_managed, self.wired = read_manifest(self.mfile)
-            if wiring_home(self.ah):  # an entry somebody changed or removed since is no longer ours, even if it comes back
+            if not self.args.no_harness and wiring_home(self.ah):  # an entry somebody changed or removed since is no longer ours, even if it comes back
                 self.wired = {path: self.wired[path] for path in ours(self.ah, self.wired, self.old_managed)}
             notices = {
                 "missing": "no manifest found — existing files are treated as user data: divergent destinations will be backed up, but nothing will be pruned this run",

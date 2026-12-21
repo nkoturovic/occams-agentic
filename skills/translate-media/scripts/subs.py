@@ -14,7 +14,7 @@ The TTS command is any program that reads text on stdin (or takes it as {text}) 
 
 from __future__ import annotations
 
-import argparse, bisect, contextlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, unicodedata, wave
+import argparse, bisect, contextlib, json, os, re, shlex, shutil, stat, subprocess, sys, tempfile, unicodedata, wave
 from pathlib import Path
 
 CUE_RE = re.compile(r"(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[ \t]*-->[ \t]*(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[^\n]*\n(.*?)(?=\n[ \t]*\n|\Z)", re.S)
@@ -45,28 +45,48 @@ def existing(raw: str, label: str) -> Path:
     return path
 
 
+def destination(raw: str | Path) -> Path:
+    """The path `raw` names, never a symlink. Nor may it create anything through a dangling link, or step back (`..`) out of a
+    directory that does not exist: to the system that is an error, while resolve() would quietly name some other file."""
+    given = Path(raw).absolute()
+    if given.is_symlink():
+        die(f"refusing to write through a symlink: {given}")
+    for part in (given, *given.parents):
+        if (part.name == ".." and not part.parent.is_dir()) or (part.is_symlink() and not part.exists()):
+            die(f"--out passes through a directory that does not exist: {given}")
+    return given.resolve()
+
+
 def output_path(raw: str | Path, *inputs: Path | None) -> Path:
-    """The path to write: never a symlink, a directory, or a file this command reads, under that or any other name (a hard link)."""
-    out = Path(raw)
-    if out.is_symlink() or (out.exists() and not out.is_file()):
-        die(f"refusing to overwrite a symlink, directory, or special file: {out}")
-    if out.exists() and any(src and os.path.samefile(out, src) for src in inputs):
-        die(f"--out must differ from the files the command reads: {out}")
-    return out.parent.resolve() / out.name
+    """The file to write: never a link, a directory, or a file this command reads, under that or any other name (a hard link)."""
+    out = destination(raw)
+    if out.exists():
+        if not out.is_file():
+            die(f"refusing to overwrite a directory or special file: {out}")
+        if any(src and os.path.samefile(out, src) for src in inputs):
+            die(f"--out must differ from the files the command reads: {out}")
+        if not os.access(out, os.W_OK):
+            die(f"refusing to replace a read-only file: {out}")
+    return out
+
+
+def put(tmp: Path, out: Path) -> None:
+    """Rename a finished temporary file over `out`, whose permissions stay as they were if it exists."""
+    umask = os.umask(0o022)
+    os.umask(umask)
+    os.chmod(tmp, stat.S_IMODE(out.stat().st_mode) if out.exists() else 0o666 & ~umask)
+    os.replace(tmp, out)
 
 
 @contextlib.contextmanager
 def replacing(out: Path):
-    """A temporary file beside `out`, renamed over it on success: a failed write keeps the old file, and nothing is written through a link."""
+    """A private temporary file beside `out`, put in its place on success: a failed write keeps the old file, and nothing is written through a link."""
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, raw = tempfile.mkstemp(prefix=f".{out.stem[:40]}.tmp.", suffix=out.suffix, dir=str(out.parent))
     os.close(fd)
-    umask = os.umask(0o022)
-    os.umask(umask)
-    os.chmod(raw, 0o666 & ~umask)
     try:
         yield Path(raw)
-        os.replace(raw, out)
+        put(Path(raw), out)
     finally:
         Path(raw).unlink(missing_ok=True)
 
@@ -207,25 +227,32 @@ def cmd_split(a: argparse.Namespace) -> int:
     if not firsts or firsts[0] != 0:
         firsts.insert(0, 0)
 
-    out = Path(a.out).resolve()
+    out = destination(a.out)
     if out.exists() and not out.is_dir():
         die(f"--out is not a directory: {out}")
     out.mkdir(parents=True, exist_ok=True)
     stale = [p for p in out.iterdir() if re.fullmatch(r"\d+\.txt", p.name)]
-    for path in (*stale, out / "index.json"):  # all checked before the first one goes
+    for path in (*stale, out / "index.json"):
         output_path(path, source, *(Path(p) for p in (a.brief, a.outline) if p))
-    for path in stale:
-        path.unlink()
     width, passages = max(2, len(str(len(firsts)))), []
-    for n, (lo, hi) in enumerate(zip(firsts, [*firsts[1:], len(cues)]), 1):
-        title = titles.get(lo, "")
-        head = f"# Passage {n} of {len(firsts)} · {clock(cues[lo][0])}–{clock(cues[hi - 1][1])}" + (f" · {title}" if title else "")
-        context = [f"~{i + 1}| {texts[i]}" for i in range(max(0, lo - 3), lo)]  # the lines before, for continuity only
-        name = f"{n:0{width}d}.txt"
-        write_text(out / name, "\n".join([head, *context, *(f"{i + 1}| {texts[i]}" for i in range(lo, hi))]) + "\n")
-        passages.append({"id": n, "file": name, "first": lo + 1, "last": hi, "start_time": clock(cues[lo][0]), "end_time": clock(cues[hi - 1][1]), "title": title})
-        print(f"{name}  {clock(cues[lo][0])}-{clock(cues[hi - 1][1])}  cues {lo + 1}-{hi}  {title}".rstrip())
-    write_text(out / "index.json", json.dumps({"subtitles": str(source), "cues": len(cues), "passages": passages}, indent=2, ensure_ascii=False) + "\n")
+    with tempfile.TemporaryDirectory(prefix=".split.tmp.", dir=str(out)) as tmp:  # everything is written before anything old goes
+        for n, (lo, hi) in enumerate(zip(firsts, [*firsts[1:], len(cues)]), 1):
+            title = titles.get(lo, "")
+            head = f"# Passage {n} of {len(firsts)} · {clock(cues[lo][0])}–{clock(cues[hi - 1][1])}" + (f" · {title}" if title else "")
+            context = [f"~{i + 1}| {texts[i]}" for i in range(max(0, lo - 3), lo)]  # the lines before, for continuity only
+            name = f"{n:0{width}d}.txt"
+            (Path(tmp) / name).write_text("\n".join([head, *context, *(f"{i + 1}| {texts[i]}" for i in range(lo, hi))]) + "\n", encoding="utf-8")
+            passages.append({"id": n, "file": name, "first": lo + 1, "last": hi, "start_time": clock(cues[lo][0]), "end_time": clock(cues[hi - 1][1]), "title": title})
+        (Path(tmp) / "index.json").write_text(json.dumps({"subtitles": str(source), "cues": len(cues), "passages": passages}, indent=2, ensure_ascii=False) + "\n",
+                                              encoding="utf-8")
+        new = [*(p["file"] for p in passages), "index.json"]
+        for name in new:
+            put(Path(tmp) / name, out / name)
+    for path in stale:
+        if path.name not in new:
+            path.unlink()
+    for p in passages:
+        print(f"{p['file']}  {p['start_time']}-{p['end_time']}  cues {p['first']}-{p['last']}  {p['title']}".rstrip())
     return 0
 
 
@@ -533,7 +560,10 @@ def main() -> int:
     s.set_defaults(func=cmd_speak)
 
     args = p.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (OSError, UnicodeError) as e:  # a full disk, a file we may not read or write
+        die(str(e))
 
 
 if __name__ == "__main__":
