@@ -21,7 +21,7 @@ Local speech-to-text: the audio never leaves the machine. `$SKILL` is this skill
   --prompt "Fourier series, Gibbs phenomenon, Dirichlet kernel"
 ```
 
-Any ffmpeg-readable audio or video works. stdout lists only the files written (named after the input); progress and errors go to stderr. Subtitle cues are moved off the pauses around them, so each starts with its speech; `json` keeps the recogniser's own times. Long recordings take minutes: allow a generous timeout or run in the background.
+Any ffmpeg-readable audio or video works. stdout lists only the files written, named after the input (an older file of that name is replaced); progress and errors go to stderr. Subtitle cues are moved off the pauses around them, so each starts with its speech; `json` keeps the recogniser's own times. Long recordings take minutes: allow a generous timeout or run in the background.
 
 Subtitles need no further step: mpv, VLC, and most players load a `.srt` that sits beside the video under the same name (`--output-dir` the video's folder). To embed them instead: `ffmpeg -i talk.mp4 -i talk.srt -map 0:v -map 0:a -map 1 -c copy -c:s mov_text -disposition:s:0 default talk.subbed.mp4` (`-c:s srt` for `.mkv`).
 

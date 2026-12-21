@@ -1,8 +1,8 @@
 ---
 name: take-notes
 description: >-
-  Timestamped notes from a recording. Use when asked for lecture, talk, meeting, or podcast notes, or a
-  write-up. Do not use for transcripts (use audio-analysis) or visuals (use video-analysis).
+  Timestamped notes from a recording. Use when asked for notes or a write-up of a lecture, talk, meeting,
+  or podcast. Do not use for transcripts (use audio-analysis) or visuals (use video-analysis).
 compatibility: >
   Requires bash, python3 3.9+, ffmpeg/ffprobe, and a Whisper backend (whisper.cpp,
   faster-whisper, or a whisper CLI) unless a transcript already exists. Frames are read
@@ -13,7 +13,7 @@ compatibility: >
 
 Produce notes someone can study instead of rewatching. **The transcript is the spine; frames add precision** (in silent video, frames are the spine). Write only what was said or shown, in the recording's language unless asked otherwise: never invent quotes, visuals, or facts, and mark the rare clarification of your own as `Editor:`.
 
-`$SKILL` is this skill's directory (the folder holding this file). It is self-contained: `scripts/transcribe` and `scripts/media.py` need only bash, python3, ffmpeg, and a Whisper backend (`transcribe --check` shows the one a run would use, or what to install); `--help` on either lists every option. Each step ends in a **Gate** — do not continue until it holds; after three failed attempts, flag the affected part for the user and proceed best-effort.
+`$SKILL` is this skill's directory (the folder holding this file); its tools, `scripts/media.py` and `scripts/transcribe`, list every option with `--help`, and `transcribe --check` names the Whisper backend a run would use or what to install. Each step ends in a **Gate**: do not continue until it holds; after three failed attempts, flag the affected part for the user and proceed best-effort.
 
 ```bash
 MEDIA=/abs/path/recording.mp4     # the recording
@@ -30,7 +30,7 @@ Deliverables: `$OUT/<Title>.md`, the frames it embeds in `$OUT/slides/`, and `$S
 python3 "$SKILL/scripts/media.py" probe "$MEDIA" --frames 6 --out "$WORK/probe"
 ```
 
-Read the JSON, view the sample frames, and fix four things (ask the user only if truly ambiguous):
+Read the JSON, view the sample frames, and decide four things (ask the user only if truly ambiguous):
 
 - **Mode** — `visual`: slides, a board, code, or a demo is on screen. `audio`: no video, or frames show only speakers. `silent`: `has_audio` is false.
 - **Genre** — see [Genres](#genres). **Language** — the spoken one.
@@ -40,7 +40,7 @@ Read the JSON, view the sample frames, and fix four things (ask the user only if
 
 ## 2. Transcript — skip in `silent` mode
 
-Point `SRT` at a transcript that already exists — user-supplied, a `subtitles.sidecar` file, or an embedded text track (`ffmpeg -i "$MEDIA" -map 0:s:0 "$WORK/embedded.srt"`) — when it is in the spoken language and reads accurately. Otherwise transcribe, priming Whisper with names and terms from the sample frames, companion slides, or the request:
+Point `SRT` at a transcript that already exists — user-supplied, a `subtitles.sidecar` file, or an embedded text track (`ffmpeg -i "$MEDIA" -map 0:s:0 "$WORK/embedded.srt"`) — when it is in the spoken language and reads accurately. Otherwise transcribe, priming Whisper with names and terms from the sample frames, companion slides, or the request (an older `$SRT` is replaced: rename one worth keeping):
 
 ```bash
 "$SKILL/scripts/transcribe" "$MEDIA" --language en --output-dir "$(dirname "$SRT")" \
@@ -49,7 +49,7 @@ Point `SRT` at a transcript that already exists — user-supplied, a `subtitles.
 
 It takes minutes on long recordings: allow a generous timeout or run it in the background. Add `--denoise` for noisy audio and `--download-model` if it reports a missing model (≈1.6 GB; tell the user). Then read the first, middle, and last ~30 lines.
 
-**Gate:** the transcript is coherent, in the expected language, and reaches the end of the recording — or, for music-only/speechless audio, note `[no speech]` and switch to `silent` mode (proceed visually from scenes/frames).
+**Gate:** the transcript is coherent, in the expected language, and reaches the end of the recording. If there is no speech, note `[no speech]` and continue in `silent` mode.
 
 ## 3. Scenes — skip in `audio` mode; run alongside step 2
 
@@ -81,7 +81,7 @@ python3 "$SKILL/scripts/media.py" fuse --outline "$WORK/outline.json" --transcri
 
 `fuse` rejects unordered sections and any quote not found in its section, then writes one bundle per section (`NN.json`): time-stamped quotes plus a `timeline` of spans, each pairing the `keyframe` on screen with the `lines` spoken over it.
 
-**Gate:** `fuse` exits 0 and every section has lines (in `silent` or `[no speech]` recordings, omit `--transcript` and require frames instead; in `visual` mode, require both).
+**Gate:** `fuse` exits 0 and every section has what its mode promises: lines (`audio`), frames (`silent`), or both (`visual`).
 
 ## 5. Write
 

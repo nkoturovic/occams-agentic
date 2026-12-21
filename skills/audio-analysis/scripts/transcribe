@@ -24,7 +24,7 @@ Options:
   -m, --model <name|path>   Model name or ggml .bin path (default: large-v3-turbo)
   -l, --language <code>     Spoken language code, or 'auto' to detect (default: auto)
   -f, --format <fmt>        Output format: srt|vtt|txt|json|all (default: srt)
-  -o, --output-dir <dir>    Output directory (default: .); files are named after the input
+  -o, --output-dir <dir>    Output directory (default: .); files take the input's name and replace older ones
   -t, --threads <n>         CPU thread count
       --prompt <text>       Vocabulary/context that primes spelling of names and terms
       --denoise             Voice-band filter for noisy recordings (highpass/lowpass + afftdn)

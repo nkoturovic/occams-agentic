@@ -22,7 +22,7 @@ TAG_RE = re.compile(r"<[^>]*>|\{\\[^}]*\}")
 LINE_RE = re.compile(r"\s*(\d+)\s*\|(.*)")
 DOUBT = "[?]"  # a translator ends a line with this to ask for a second look
 LINE_CHARS, CUE_CHARS = 42, 84  # one subtitle line, and the two lines a cue may show
-SENTENCE_END = (".", "?", "!", "…", '."', '?"', '!"', ".”", "?”", "!”")
+SENTENCE_END = re.compile(r"[.?!…。？！؟۔।]['\"’”“»」』)\]\s]*$")  # the full stops of several scripts; a closing quote may follow
 RATE = 24000  # voice track sample rate (mono, 16-bit)
 # The voice is levelled, then keys a compressor on the original: it drops by a fixed amount (the dry share that `mix`
 # leaves) while the voice speaks and returns in the pauses.
@@ -107,6 +107,11 @@ def read_cues(path: Path) -> list[tuple[float, float, str]]:
     return sorted(cues)
 
 
+def write_srt(path: Path, cues: list[tuple[float, float, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{n}\n{stamp(s)} --> {stamp(e)}\n{text}\n\n" for n, (s, e, text) in enumerate(cues, 1)), encoding="utf-8")
+
+
 def load_brief(raw: str | None) -> dict:
     """The translation brief. The tool reads its glossary, keep list, corrections, and speakers; the rest is for the translator."""
     brief = load_json(existing(raw, "brief"), "brief") if raw else {}
@@ -165,7 +170,7 @@ def cmd_split(a: argparse.Namespace) -> int:
         firsts, count = [0], 0
         for i in range(1, len(cues)):
             count += 1
-            at_break = cues[i][0] - cues[i - 1][1] >= 1.0 or texts[i - 1].endswith((".", "?", "!", "…"))
+            at_break = cues[i][0] - cues[i - 1][1] >= 1.0 or SENTENCE_END.search(texts[i - 1])
             if (count >= a.cues and at_break) or count >= a.cues * 1.5:
                 firsts.append(i)
                 count = 0
@@ -302,8 +307,7 @@ def cmd_join(a: argparse.Namespace) -> int:
     out = Path(a.out).resolve() if a.out else source.with_name(re.sub(r"\.[A-Za-z]{2,3}(-[A-Za-z0-9]+)*$", "", source.stem) + f".{a.lang}.srt")
     if out == source:
         die("--out must differ from the source subtitles")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("".join(f"{n}\n{stamp(s)} --> {stamp(e)}\n{text}\n\n" for n, (s, e, text) in enumerate(entries, 1)), encoding="utf-8")
+    write_srt(out, entries)
     print(out)
     blank = sum(1 for text in done.values() if not text)
     print(f"cues: {len(entries)} written from {len(cues)} ({blank} left blank), to review: {len(notes)}")
@@ -344,18 +348,13 @@ def to_cyrillic(text: str) -> str:
 
 # -- script, speak ---------------------------------------------------------
 
-def write_srt(path: Path, cues: list[tuple[float, float, str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(f"{n}\n{stamp(s)} --> {stamp(e)}\n{text}\n\n" for n, (s, e, text) in enumerate(cues, 1)), encoding="utf-8")
-
-
 def cmd_script(a: argparse.Namespace) -> int:
     source, out = existing(a.subtitles, "subtitle file").resolve(), Path(a.out).resolve()
     if out == source:
         die("--out must differ from the source subtitles")
     lines, names = [], voices(load_brief(a.brief))
     for start, end, text in read_cues(source):  # a sentence cut across cues is spoken as one breath; a named speaker starts a new line
-        if (lines and not speaker(text, names)[0] and not lines[-1][2].endswith(SENTENCE_END) and start - lines[-1][1] < 0.8
+        if (lines and not speaker(text, names)[0] and not SENTENCE_END.search(lines[-1][2]) and start - lines[-1][1] < 0.8
                 and len(lines[-1][2]) + len(text) < a.max_chars):
             lines[-1] = (lines[-1][0], end, f"{lines[-1][2]} {text}")
         else:

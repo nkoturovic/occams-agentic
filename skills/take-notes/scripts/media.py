@@ -109,9 +109,9 @@ def media_info(media: Path) -> tuple[float, int, list[dict]]:
         fmt = info.get("format") or {}
         dur = float(fmt.get("duration") or 0)
     except (ValueError, TypeError, AttributeError):
-        die(f"ffprobe returned no usable duration for {media}")
+        dur = 0.0
     if dur <= 0:
-        die(f"ffprobe reports a non-positive duration for {media}")
+        die(f"{media} states no duration, as browser recordings often do not; remux it first: ffmpeg -i IN -c copy OUT")
     try:
         size = int(fmt.get("size") or 0)
     except (TypeError, ValueError):

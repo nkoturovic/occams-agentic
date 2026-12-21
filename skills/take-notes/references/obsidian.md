@@ -1,6 +1,6 @@
 # Obsidian note definition
 
-The note is a study companion to the recording: every section, slide, quote, and key statement is a link that makes the player jump to that moment; its properties feed Bases and Dataview; its key statements can be embedded in other notes. Follow this definition exactly in Obsidian mode — it replaces the Markdown column of `SKILL.md`.
+The note is a study companion to the recording: every section, slide, quote, and key statement is a link that makes the player jump to that moment; its properties feed Bases and Dataview; its key statements can be embedded in other notes. Follow this definition exactly in Obsidian mode; it replaces the **Markdown** format of `SKILL.md`.
 
 Time links are played by the **Media Extended** plugin (clicking one opens the player in a split pane and seeks). Without it the note still reads correctly, but links open the file at 0:00: say so once if `.obsidian/plugins/media-extended/` is missing.
 

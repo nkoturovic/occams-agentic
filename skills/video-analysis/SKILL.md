@@ -1,8 +1,8 @@
 ---
 name: video-analysis
 description: >-
-  Answer from what a video shows, with timestamps. Use when asked what a video or screen recording shows
-  or to read text on screen. Do not use for speech (use audio-analysis) or notes (use take-notes).
+  Timestamped answers from video frames. Use when asked what a video or screen recording shows, or to read
+  its on-screen text. Do not use for speech (use audio-analysis) or notes (use take-notes).
 compatibility: >
   Requires python3 3.9+ and ffmpeg/ffprobe. Video or frames are read natively when the model
   supports it; text-only models need an OpenAI-compatible multimodal API (OPENROUTER_API_KEY,

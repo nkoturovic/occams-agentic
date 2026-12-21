@@ -967,7 +967,7 @@ class ApiServer:
 
 
 def test_media_probe() -> None:
-    for sub in ([], ["probe"], ["scenes"], ["clip"], ["fuse"], ["mux"], ["analyze"]):
+    for sub in ([], ["probe"], ["scenes"], ["clip"], ["fuse"], ["mux"], ["check"], ["analyze"]):
         assert run(MP + sub + ["--help"]).returncode == 0
     d = TMP / "probe"; vault = d / "my-vault"; (vault / ".obsidian").mkdir(parents=True)
     lec = vault / "Courses/lec.mp4"; lec.parent.mkdir(); lec.write_bytes(b"0" * 2048)
@@ -1012,7 +1012,7 @@ def test_media_probe() -> None:
     pd5 = json.loads(run(MP + ["probe", str(pod), "--out", str(vault / "Notes/pod-notes/.work/probe")], env=env, cwd=d).stdout)
     assert pd5["obsidian_vault"] == str(vault.resolve())
     for name, args, tok in (("silent.mp4", ["--frames", "-1"], "--frames"), ("silent.mp4", ["--frames", "2"], "--out"),
-                            ("nodur.mp4", [], "duration"), ("bad.mp4", [], "moov atom not found"), ("missing.mp4", [], "not found")):
+                            ("nodur.mp4", [], "no duration"), ("nodur.mp4", [], "-c copy"), ("bad.mp4", [], "moov atom not found"), ("missing.mp4", [], "not found")):
         if name != "missing.mp4": (d / name).write_bytes(b"0")
         r = run(MP + ["probe", str(d / name), *args], env=env, cwd=d)
         assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (name, r.stderr)
@@ -1894,6 +1894,13 @@ def test_subs() -> None:
     assert (d / "voice.srt").read_text() == ("1\n00:00:00,000 --> 00:00:04,000\nThis sentence is cut across two cues.\n\n2\n00:00:04,100 --> 00:00:06,000\nA new one\n\n"
                                              "3\n00:00:08,000 --> 00:00:09,000\nafter a pause.\n\n")
     assert run(SP + ["script", str(sc), "--out", str(d / "voice2.srt"), "--max-chars", "10"]).returncode == 0 and (d / "voice2.srt").read_text().count("-->") == 4
+    # A sentence ends at the full stop of any script, with or without a closing quote; split and script agree on it
+    said = ("こんにちは。", "« Vraiment ? »", "„Gut.“", 'He said "no."', "كيف حالك؟", "ठीक है।", "no stop here", "so it goes on.")
+    (d / "stops.srt").write_text("".join(f"{i}\n00:00:{2 * i:02d},000 --> 00:00:{2 * i + 2:02d},000\n{t}\n\n" for i, t in enumerate(said, 1)), encoding="utf-8")
+    assert run(SP + ["script", str(d / "stops.srt"), "--out", str(d / "stops.voice.srt")]).returncode == 0
+    assert re.findall(r"-->.*\n(.+)\n", (d / "stops.voice.srt").read_text(encoding="utf-8")) == [*said[:6], "no stop here so it goes on."]
+    r = run(SP + ["split", str(d / "stops.srt"), "--out", str(d / "stops"), "--cues", "1"])
+    assert [ln.split("cues ")[1].strip() for ln in r.stdout.splitlines()] == ["1-1", "2-2", "3-3", "4-4", "5-5", "6-6", "7-8"], r.stdout + r.stderr
     # Several speakers: a cue that opens with the name of a speaker in the brief ("Name: ...") starts a new line of the voice script
     cast = d / "cast.json"
     cast.write_text(json.dumps({"speakers": [{"name": "Ana", "gender": "female", "voice": "amy"}, {"name": "Marko", "voice": "joe"}, {"name": "Guest"}]}))
@@ -2066,7 +2073,7 @@ def test_standalone_skills() -> None:
             "class WhisperModel:\n"
             "    def __init__(self, *a, **k): pass\n"
             "    def transcribe(self, audio, **k):\n"
-            "        return iter([NS(start=0.5, end=3.0, text='Dobar dan svima.'), NS(start=3.2, end=6.0, text='Danas radimo izvode.')]), NS(language='sr')\n")
+            "        return iter([NS(start=0.5, end=3.0, text='Hola a todos.'), NS(start=3.2, end=6.0, text='Hoy vemos las derivadas.')]), NS(language='es')\n")
         skill, cwd, env = sandbox("translate-media")
         env.update(PATH=str(rb), PYTHONPATH=str(stub2))
         rec = root / "films" / "recording.mp4"; rec.parent.mkdir()
@@ -2082,11 +2089,13 @@ def test_standalone_skills() -> None:
         translate = 'for f in "$WORK"/[0-9]*.txt; do sed -E "s/^([0-9]+)\\\\| .*/\\\\1| Translated line number \\\\1./" "$f" > "${f%.txt}.$TO.txt"; done'
         inline = documented("translate-media")
         assert sorted(next(sub for sub in ("probe", "translit") if f" {sub} " in c) for c in inline) == ["probe", "translit"]
-        script([blocks[0], 'mkdir -p "$WORK"', f'cp "{root / "brief-example.json"}" "$WORK/brief.json"', blocks[1], blocks[2], translate, *blocks[3:], *inline], env, cwd)
+        script([blocks[0], 'mkdir -p "$WORK"', f'cp "{root / "brief-example.json"}" "$WORK/brief.json"', blocks[1], blocks[2], translate, *blocks[3:5], 'mv "$WORK/recording.mkv" "$WORK/subtitles-only.mkv"', *blocks[5:], *inline], env, cwd)
         assert (rec.parent / "recording.en.srt").read_text().count("Translated line number") == 2 and (rec.parent / "recording.en.m4a").stat().st_size > 0
-        streams = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:stream_tags=language", "-of", "csv=p=0",
-                       str(rec.parent / "recording-translation/recording.mkv")]).stdout.split()
-        assert streams == ["video", "audio", "audio,en", "subtitle,en"], streams
+        spoken = json.loads(example[0])["source"]
+        for name, want in (("subtitles-only", ["video", "audio", f"subtitle,{spoken}", "subtitle,en"]), ("recording", ["video", "audio", "audio,en", "subtitle,en"])):
+            streams = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:stream_tags=language", "-of", "csv=p=0",
+                           str(rec.parent / f"recording-translation/{name}.mkv")]).stdout.split()
+            assert streams == want, (name, streams)
 
     # Nothing reached outside the sandbox: HOME stayed empty (no ~/.agents, no caches) and no bytecode appeared in the copies
     assert list(home.iterdir()) == [] and not list(root.rglob("__pycache__")) and not list(root.rglob("*.pyc"))

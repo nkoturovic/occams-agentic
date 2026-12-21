@@ -1,8 +1,8 @@
 ---
 name: translate-media
 description: >-
-  Subtitles and optional voice-over in another language. Use when a recording or subtitle file needs
-  translating. Do not use for same-language subtitles (use audio-analysis) or notes (use take-notes).
+  Subtitles or a voice-over in another language. Use when a recording or subtitle file needs translating.
+  Do not use for same-language subtitles (use audio-analysis) or notes (use take-notes).
 compatibility: >
   Requires python3 3.9+. A recording without subtitles also needs bash, ffmpeg, and a
   Whisper backend. A voice-over needs ffmpeg and any text-to-speech command that writes a WAV.
@@ -12,12 +12,12 @@ compatibility: >
 
 The translation is yours: meaning, register, and the terms the field really uses in the target language. The tools carry the timing and catch mechanical slips; they never translate. Subtitles come first — everything else is built from them.
 
-`$SKILL` is this skill's directory (the folder holding this file). It is self-contained: `scripts/subs.py`, `scripts/media.py`, and `scripts/transcribe` need nothing else; `--help` on each lists every option. Each step ends in a **Gate**.
+`$SKILL` is this skill's directory (the folder holding this file); its tools, `scripts/subs.py`, `scripts/media.py`, and `scripts/transcribe`, list every option with `--help`. A step with a **Gate** is not done until the gate holds.
 
 ```bash
 MEDIA=/abs/path/recording.mp4      # leave out --media below when only a subtitle file exists
+FROM=es TO=en                      # spoken and target language codes
 SRC="${MEDIA%.*}.srt"              # subtitles in the spoken language
-TO=en                              # target language code
 WORK="${MEDIA%.*}-translation"     # brief, passages, voice script
 ```
 
@@ -28,7 +28,7 @@ Deliverable: `${MEDIA%.*}.$TO.srt` beside the recording, where players offer it 
 Reuse subtitles in the spoken language when they exist (`python3 "$SKILL/scripts/media.py" probe "$MEDIA"` lists sidecar and embedded ones). Otherwise:
 
 ```bash
-"$SKILL/scripts/transcribe" "$MEDIA" --language sr --output-dir "$(dirname "$SRC")"     # writes $SRC
+"$SKILL/scripts/transcribe" "$MEDIA" --language "$FROM" --output-dir "$(dirname "$SRC")"     # writes $SRC, replacing an older one
 ```
 
 **Gate:** `$SRC` reads coherently to the end of the recording.
@@ -38,15 +38,15 @@ Reuse subtitles in the spoken language when they exist (`python3 "$SKILL/scripts
 Gather what a human translator would ask for, cheapest first: notes already written from this recording, its slides or a handful of frames (`media.py scenes`), companion documents, what the user told you, then the subtitles themselves. Write `$WORK/brief.json`:
 
 ```json
-{"source": "sr", "target": "en", "variety": "US English", "purpose": "subtitles",
+{"source": "es", "target": "en", "variety": "US English", "purpose": "subtitles",
  "summary": "University lecture on numerical differentiation; one lecturer, informal but precise.",
- "speakers": [{"name": "Lecturer", "gender": "female", "addresses": "students, formally"}],
- "glossary": {"razlik* u napred": "forward difference", "red* tačnosti": "order of accuracy"},
- "keep": ["polfit_eval", "Octave"],
- "corrections": {"Tejlorovog rada": "Tejlorovog reda"}}
+ "speakers": [{"name": "Lecturer", "gender": "female", "addresses": "students, informally"}],
+ "glossary": {"diferencia* progresiva*": "forward difference", "orden de precisión": "order of accuracy", "orden de Octave": "Octave command"},
+ "keep": ["polyfit", "Octave"],
+ "corrections": {"serie de Teilor": "serie de Taylor"}}
 ```
 
-- `glossary` — source term to the established target term; `*` stands for any word ending. One word often needs several entries: the same noun can be "series" in one phrase and "order" in another.
+- `glossary` — source term to the established target term; `*` stands for any word ending. One word often needs several entries: *orden* is an "order" in one phrase and a "command" in another.
 - `keep` — code, identifiers, and names that stay exactly as written.
 - `corrections` — recognition slips in the source, repaired before anything is translated.
 - `speakers` — gender and form of address decide verb forms, pronouns, and formality. If unknown, say so here; never guess.
@@ -85,7 +85,7 @@ Builds the subtitle file on the source timings: long lines become several timed 
 
 ## 6. Review
 
-Give the result to an independent reviewer with fresh context, in two passes:
+Give the result to an independent reviewer with fresh context (if there is none, re-read it from disk yourself), in two passes:
 
 1. **As a viewer** — read only the translated file: unnatural phrasing, inconsistent terms, wrong register, lines that make no sense alone.
 2. **Against the source** — three passages plus every `doubt` line: meaning, numbers, names, gender.
@@ -96,10 +96,10 @@ Findings are `MUST-FIX`, `SHOULD-FIX`, or `NIT`; fix and re-join until `APPROVE`
 
 ## Optional extras
 
-- **One file with selectable languages** — the recording, untouched, plus every subtitle and audio track, each tagged with its language:
+- **One file with selectable languages** — the recording, untouched, plus every subtitle and audio track, each tagged with its language (from a `LANG=` prefix or a name like `talk.en.srt`):
 
   ```bash
-  python3 "$SKILL/scripts/media.py" mux "$MEDIA" --subtitles "$SRC" --subtitles "${MEDIA%.*}.$TO.srt" --out "$WORK/recording.mkv"
+  python3 "$SKILL/scripts/media.py" mux "$MEDIA" --subtitles "$FROM=$SRC" --subtitles "${MEDIA%.*}.$TO.srt" --out "$WORK/recording.mkv"
   ```
 
 - **Voice-over** — spoken translation over the original, which stays audible underneath. Choose the best text-to-speech command available for the target language; quality differs widely between languages.
