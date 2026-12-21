@@ -104,34 +104,14 @@ else
   die "No Whisper backend found. Install whisper-cli/whisper-cpp or faster-whisper/whisper on PATH, or set WHISPER_NIX_FLAKE with nix."
 fi
 
-# Prepare 16kHz mono PCM WAV unless input already matches
-is_16k_mono_wav() {
-  [[ "${1,,}" == *.wav ]] || return 1
-  command -v ffprobe >/dev/null 2>&1 || return 1
-  local info
-  info="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 "$1" 2>/dev/null || true)"
-  [[ "$info" == "pcm_s16le,16000,1" ]]
-}
-
-BASENAME="$(basename "$INPUT")"
-BASENAME="${BASENAME%.*}"
-[[ -n "$BASENAME" ]] || BASENAME="$(basename "$INPUT")"
-mkdir -p "$OUTPUT_DIR"
-
-AUDIO_IN="$INPUT"
-if ! is_16k_mono_wav "$INPUT"; then
-  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found — required to convert media to 16kHz mono WAV"
-  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/occams-transcribe.XXXXXX")"
-  AUDIO_IN="$TMP_DIR/${BASENAME}.wav"
-  printf 'Converting %s -> 16kHz mono WAV...\n' "$INPUT" >&2
-  ffmpeg -y -v error -i "$INPUT" -vn -acodec pcm_s16le -ar 16000 -ac 1 "$AUDIO_IN"
-fi
-
 # Resolve/download ggml model for whisper.cpp backends (sets MODEL_PATH in parent shell)
 resolve_ggml_model() {
   if [[ -f "$MODEL" ]]; then
     MODEL_PATH="$MODEL"
     return 0
+  fi
+  if [[ "$MODEL" == */* ]]; then
+    die "Whisper model file not found: $MODEL"
   fi
   local name="${MODEL#ggml-}"; name="${name%.bin}"
   local path="${MODEL_DIR}/ggml-${name}.bin"
@@ -164,6 +144,32 @@ resolve_ggml_model() {
 
 if [[ "$BACKEND_KIND" == "whispercpp" || "$BACKEND_KIND" == "nix-whispercpp" ]]; then
   resolve_ggml_model
+fi
+
+# Prepare 16kHz mono PCM WAV unless input already matches
+is_16k_mono_wav() {
+  [[ "${1,,}" == *.wav ]] || return 1
+  command -v ffprobe >/dev/null 2>&1 || return 1
+  local info
+  info="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 "$1" 2>/dev/null || true)"
+  [[ "$info" == "pcm_s16le,16000,1" ]]
+}
+
+BASENAME="$(basename "$INPUT")"
+BASENAME="${BASENAME%.*}"
+[[ -n "$BASENAME" ]] || BASENAME="$(basename "$INPUT")"
+mkdir -p "$OUTPUT_DIR"
+
+AUDIO_IN="$INPUT"
+if ! is_16k_mono_wav "$INPUT"; then
+  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found — required to convert media to 16kHz mono WAV"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/occams-transcribe.XXXXXX")"
+  AUDIO_IN="$TMP_DIR/${BASENAME}.wav"
+  printf 'Converting %s -> 16kHz mono WAV...\n' "$INPUT" >&2
+  ffmpeg -y -v error -i "$INPUT" -vn -acodec pcm_s16le -ar 16000 -ac 1 "$AUDIO_IN"
+fi
+
+if [[ "$BACKEND_KIND" == "whispercpp" || "$BACKEND_KIND" == "nix-whispercpp" ]]; then
   if [[ "$(uname -s)" == "Linux" && -z "${VK_ICD_FILENAMES:-}" ]]; then
     for icd in /usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
                /usr/share/vulkan/icd.d/nvidia_icd.json \

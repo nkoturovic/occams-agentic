@@ -23,6 +23,10 @@ from pathlib import Path
 
 DEFAULT_BASE = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL = "google/gemini-2.5-flash"
+CLOUD_FALLBACK_KEYS = {
+    "openrouter.ai": "OPENROUTER_API_KEY",
+    "api.openai.com": "OPENAI_API_KEY",
+}
 
 MIME_MAP = {
     ".mp4": "mp4", ".mpeg": "mpeg", ".mov": "mov", ".avi": "avi",
@@ -110,19 +114,13 @@ def resolve_endpoint() -> tuple[str, str]:
     if parsed.scheme not in ("http", "https") or not hostname:
         sys.exit(f"Error: invalid VIDEO_API_BASE URL: {base}")
 
-    api_key = os.environ.get("VIDEO_API_KEY") or ""
-    if not api_key:
-        if hostname == "openrouter.ai":
-            api_key = os.environ.get("OPENROUTER_API_KEY") or ""
-        elif hostname == "api.openai.com":
-            api_key = os.environ.get("OPENAI_API_KEY") or ""
+    fallback_env = CLOUD_FALLBACK_KEYS.get(hostname) if parsed.scheme == "https" else None
+    api_key = os.environ.get("VIDEO_API_KEY") or (os.environ.get(fallback_env) or "" if fallback_env else "")
 
     if not api_key:
-        if hostname == "openrouter.ai":
-            sys.exit("Error: set VIDEO_API_KEY or OPENROUTER_API_KEY in the environment.")
-        if hostname == "api.openai.com":
-            sys.exit("Error: set VIDEO_API_KEY or OPENAI_API_KEY in the environment.")
-        sys.exit(f"Error: set VIDEO_API_KEY in the environment for custom endpoint {hostname}.")
+        if fallback_env:
+            sys.exit(f"Error: set VIDEO_API_KEY or {fallback_env} in the environment.")
+        sys.exit(f"Error: set VIDEO_API_KEY in the environment for custom endpoint {parsed.scheme}://{hostname}.")
     return endpoint, api_key
 
 
@@ -134,19 +132,32 @@ def call_api(endpoint: str, api_key: str, model: str, parts: list[dict], timeout
     req = urllib.request.Request(endpoint, data=payload, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("API response is not a JSON object")
     if "error" in data:
         err = data["error"]
         msg = err.get("message") if isinstance(err, dict) else str(err)
         raise RuntimeError(f"API error: {msg}")
     choices = data.get("choices") or []
-    content = choices[0].get("message", {}).get("content") if choices and isinstance(choices[0], dict) else None
+    msg = (choices[0].get("message") or {}) if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    content = msg.get("content") if isinstance(msg, dict) else None
     if not content:
         raise RuntimeError("API response missing message content")
     return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Analyze a video via OpenRouter or OpenAI-compatible multimodal API")
+    epilog = (
+        "Environment:\n"
+        "  OPENROUTER_API_KEY, OPENAI_API_KEY  Ambient keys for https://openrouter.ai and https://api.openai.com\n"
+        "  VIDEO_API_BASE, VIDEO_API_KEY       Custom OpenAI-compatible base URL and explicit API key\n"
+        f"  VIDEO_MODEL                         Default model override (default: {DEFAULT_MODEL})"
+    )
+    p = argparse.ArgumentParser(
+        description="Analyze a video via OpenRouter or OpenAI-compatible multimodal API",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("video", help="Path to video file")
     p.add_argument("prompt_pos", nargs="?", default=None, help="Optional positional prompt")
     p.add_argument("-p", "--prompt", default=None, help="Analysis prompt (overrides positional prompt)")
@@ -209,7 +220,7 @@ def main() -> int:
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")[:400]
             sys.exit(f"API HTTP error ({e.code}): {body}")
-        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as e:
+        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError) as e:
             sys.exit(f"Error: {e}")
 
     if args.as_json:

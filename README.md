@@ -14,7 +14,7 @@ cd occams-agentic
 ./bin/bootstrap.sh --uninstall  # Remove managed files only (keeps wiki/repos/scratch)
 ```
 
-Requires `python3` (stdlib only) for bootstrap and Python scripts; `ffmpeg` and a Whisper CLI are optional and needed only for media skills.
+Requires `python3 >= 3.9` (stdlib only) for bootstrap and Python scripts; `ffmpeg` and a Whisper CLI are optional and needed only for media skills.
 
 ## What's Included
 
@@ -46,7 +46,7 @@ No API keys are required by default — transcription, scene detection, clipping
 | `WHISPER_NIX_FLAKE` | `scripts/transcribe` | Optional Nix flake ref fallback when no Whisper CLI is on `PATH` |
 | `OPENROUTER_API_KEY` | `scripts/analyze-video.py` | API key for default OpenRouter endpoint (`https://openrouter.ai/api/v1`) |
 | `VIDEO_API_BASE` | `scripts/analyze-video.py` | Custom OpenAI-compatible multimodal base URL |
-| `VIDEO_API_KEY` | `scripts/analyze-video.py` | API key override for `VIDEO_API_BASE` |
+| `VIDEO_API_KEY` | `scripts/analyze-video.py` | API key override for `VIDEO_API_BASE` (`https://api.openai.com` also accepts `OPENAI_API_KEY`; ambient cloud keys apply to `https://` only) |
 | `VIDEO_MODEL` | `scripts/analyze-video.py` | Model override (default: `google/gemini-2.5-flash`) |
 
 ## Multi-Harness Integration

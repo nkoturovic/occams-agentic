@@ -551,7 +551,15 @@ PI_ALIAS="$PI_CASE/aliased-app"; mkdir -p "$PI_ALIAS"
 printf '\n- [[aliased-app|Aliased App]] — existing\n' >> "$PI_AH/wiki/index.md"
 HOME="$PI_HOME" AGENTS_HOME="$PI_AH" python3 -B "$REPO_ROOT/scripts/project-init.py" --project-path "$PI_ALIAS" --no-local --quiet
 [[ "$(grep -c "aliased-app" "$PI_AH/wiki/index.md")" == "1" ]] || die "aliased link caused duplicate index entry"
-ok "project-init.py: guards, --dry-run, minimal .agents/, --no-local, aliased-link dedup, passes wiki-lint 0/0"
+# Root-anchored /.agents/ and /.agents in .gitignore must not be duplicated:
+for gi_pat in "/.agents/" "/.agents"; do
+  PI_GI="$PI_CASE/gi-${gi_pat//\//_}"; mkdir -p "$PI_GI"
+  git -C "$PI_GI" init --quiet
+  printf '%s\n' "$gi_pat" > "$PI_GI/.gitignore"
+  HOME="$PI_HOME" AGENTS_HOME="$PI_AH" python3 -B "$REPO_ROOT/scripts/project-init.py" --project-path "$PI_GI" --quiet
+  [[ "$(cat "$PI_GI/.gitignore")" == "$gi_pat" ]] || die "project-init duplicated gitignore entry for $gi_pat"
+done
+ok "project-init.py: guards, --dry-run, minimal .agents/, --no-local, aliased-link dedup, root-anchored gitignore, passes wiki-lint 0/0"
 
 # ===========================================================================
 # 3. WIKI-LINT.PY TESTS
@@ -582,7 +590,7 @@ summary: "Dotted slug test"
 type: concept
 related:
   - overview
-sources: [raw/articles/raw-doc.md]
+sources: [raw/articles/raw-doc.md, https://example.com/raw/not-local, session notes]
 created: 2026-01-01
 updated: 2026-06-20
 ---
@@ -655,6 +663,27 @@ updated: 2026-06-20
 ---
 See [[overview]].
 MD
+mkdir -p "$WL/patterns"
+cat > "$WL/concepts/dup.md" <<'MD'
+---
+summary: "Dup in concepts"
+type: concept
+sources: [raw/missing.md, https://example.com/ok, plain note]
+created: 2026-01-01
+updated: 2026-06-20
+---
+See [[overview]] and qualified [[patterns/dup]].
+MD
+cat > "$WL/patterns/dup.md" <<'MD'
+---
+summary: "Dup in patterns"
+type: pattern
+sources: [raw/articles/raw-doc.md]
+created: 2026-01-01
+updated: 2026-06-20
+---
+Ambiguous bare link: [[dup]].
+MD
 BAD_OUT="$(python3 -B "$REPO_ROOT/scripts/wiki-lint.py" --wiki-dir "$WL" --json)"
 python3 -B - "$BAD_OUT" <<'PY'
 import json, sys
@@ -662,8 +691,8 @@ findings = json.loads(sys.argv[1])["findings"]
 cats = {f["category"] for f in findings}
 msgs = "\n".join(f["message"] for f in findings)
 for req in (
-    "unexpected-dir", "dead-link", "orphan", "frontmatter", "frontmatter-type",
-    "frontmatter-date", "frontmatter-related", "broken-related-slug",
+    "unexpected-dir", "dead-link", "ambiguous-link", "orphan", "frontmatter", "frontmatter-type",
+    "frontmatter-date", "frontmatter-related", "broken-related-slug", "broken-source",
     "stale-project-page", "project-path",
 ):
     assert req in cats, f"missing category {req} in {cats}"
@@ -673,6 +702,12 @@ assert "inline-fake" not in msgs and "fenced-fake" not in msgs, "code blocks not
 assert "YYYY-MM-DD" in msgs and "2026-02-30" in msgs, "invalid/placeholder dates not caught"
 assert "related: must be a YAML list" in msgs, "non-list related not caught"
 assert "no-such-page" in msgs and "raw/README" in msgs, "broken related slugs not caught"
+broken_srcs = [f["message"] for f in findings if f["category"] == "broken-source"]
+assert any("raw/missing.md" in m for m in broken_srcs), broken_srcs
+assert not any("example.com" in m or "plain note" in m for m in broken_srcs), broken_srcs
+ambig = [f["message"] for f in findings if f["category"] == "ambiguous-link"]
+assert any("[[dup]]" in m and "concepts/dup.md" in m and "patterns/dup.md" in m for m in ambig), ambig
+assert not any("[[patterns/dup]]" in m for m in ambig), ambig
 PY
 # Missing index.md returns exit code 1 with error:
 set +e
@@ -680,7 +715,7 @@ ERR_OUT="$(python3 -B "$REPO_ROOT/scripts/wiki-lint.py" --wiki-dir "$TMP/empty-w
 set -e
 [[ $RC_ERR -eq 1 ]] || die "missing index.md should exit 1, got $RC_ERR"
 assert_contains "$ERR_OUT" "Missing index file"
-ok "wiki-lint.py: dotted slugs, raw isolation, code-strip, orphans, types, ISO dates, related schema/slugs, junk dirs, staleness, --json"
+ok "wiki-lint.py: dotted slugs, raw isolation, code-strip, orphans, types, ISO dates, related/sources, ambiguous links, junk dirs, staleness, --json"
 
 # ===========================================================================
 # 4. LECTURE-MEDIA.PY TESTS
@@ -797,6 +832,48 @@ LM_OUT4="$(PATH="$LM_MOCK:$PATH" python3 -B "$REPO_ROOT/scripts/lecture-media.py
 set -e
 [[ $LM_RC4 -ne 0 ]] || die "lecture-media scenes succeeded despite all keyframes failing"
 assert_contains "$LM_OUT4" "all keyframe extractions failed"
+# Mock ffmpeg failure in detect_scene_ts slices stderr tail (not head banner) & passes -hide_banner:
+LM_MOCK_TAIL="$LM/mock_tail_bin"; mkdir -p "$LM_MOCK_TAIL"
+cat > "$LM_MOCK_TAIL/ffprobe" <<'SH'
+#!/usr/bin/env bash
+echo "10.0"
+SH
+cat > "$LM_MOCK_TAIL/ffmpeg" <<'SH'
+#!/usr/bin/env bash
+[[ "$1" == "-hide_banner" ]] || { echo "MISSING_HIDE_BANNER" >&2; exit 2; }
+printf '%0.sX' {1..400} >&2
+printf '\nTAIL_SCENE_ERROR_MARKER\n' >&2
+exit 1
+SH
+chmod +x "$LM_MOCK_TAIL/ffprobe" "$LM_MOCK_TAIL/ffmpeg"
+set +e
+LM_OUT5="$(PATH="$LM_MOCK_TAIL:$PATH" python3 -B "$REPO_ROOT/scripts/lecture-media.py" scenes "$LM/dummy.mp4" --out "$LM/sc_fail_tail" --max-frames 2 2>&1)"; LM_RC5=$?
+set -e
+[[ $LM_RC5 -ne 0 ]] || die "lecture-media scenes succeeded despite scene detect failure"
+assert_contains "$LM_OUT5" "TAIL_SCENE_ERROR_MARKER"
+assert_not_contains "$LM_OUT5" "MISSING_HIDE_BANNER"
+# Mock ffmpeg final pass failing after writing > max_bytes returns "error" (not "oversize") and unlinks partial file:
+LM_MOCK_CLIP="$LM/mock_clip_fail_bin"; mkdir -p "$LM_MOCK_CLIP"
+cat > "$LM_MOCK_CLIP/ffmpeg" <<'SH'
+#!/usr/bin/env bash
+if [[ "${2:-}" == "-encoders" ]]; then echo "libx264"; exit 0; fi
+out="${@: -1}"
+dd if=/dev/zero of="$out" bs=1024 count=4 2>/dev/null
+exit 1
+SH
+chmod +x "$LM_MOCK_CLIP/ffmpeg"
+cat > "$LM/clip_fail_fused.json" <<'JSON'
+{"segments":[{"segment_id":1,"has_visual":true,"section":{"start_seconds":0,"end_seconds":2}}]}
+JSON
+PATH="$LM_MOCK_CLIP:$PATH" python3 -B "$REPO_ROOT/scripts/lecture-media.py" clips "$LM/dummy.mp4" \
+  --segments "$LM/clip_fail_fused.json" --out "$LM/clips_fail_out" --max-mb 0.001 2>/dev/null
+python3 -B - "$LM/clip_fail_fused.json" "$LM/clips_fail_out" <<'PY'
+import json, os, sys
+seg = json.load(open(sys.argv[1]))["segments"][0]
+assert seg["clip_status"] == "error", seg
+assert seg["clip_path"] is None, seg
+assert not os.listdir(sys.argv[2]), os.listdir(sys.argv[2])
+PY
 # Real ffmpeg smoke test on a tiny 2s synthetic video (when ffmpeg is installed):
 if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
   ffmpeg -y -v error -f lavfi -i color=c=navy:s=160x120:d=2 -f lavfi -i anullsrc=r=16000:cl=mono -t 2 \
@@ -824,26 +901,96 @@ ok "lecture-media.py: --help, SRT/VTT/JSON fuse, input validation, all-fail non-
 # 5. ANALYZE-VIDEO.PY TESTS
 # ===========================================================================
 
-python3 -B "$REPO_ROOT/scripts/analyze-video.py" --help >/dev/null
+AV_HELP="$(python3 -B "$REPO_ROOT/scripts/analyze-video.py" --help 2>&1)"
+assert_contains "$AV_HELP" "Environment:"
+assert_contains "$AV_HELP" "OPENROUTER_API_KEY"
+assert_contains "$AV_HELP" "OPENAI_API_KEY"
+assert_contains "$AV_HELP" "VIDEO_API_BASE"
+assert_contains "$AV_HELP" "VIDEO_API_KEY"
+assert_contains "$AV_HELP" "VIDEO_MODEL"
 set +e
 OUT="$(python3 -B "$REPO_ROOT/scripts/analyze-video.py" /nonexistent/file.mp4 2>&1)"; RC1=$?
 touch "$TMP/empty.mp4"
 OUT2="$(env -u OPENROUTER_API_KEY -u VIDEO_API_KEY -u OPENAI_API_KEY -u VIDEO_API_BASE python3 -B "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" 2>&1)"; RC2=$?
 OUT3="$(VIDEO_API_KEY=dummy python3 -B "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" --max-mb -1 2>&1)"; RC3=$?
-# Cross-host key isolation tests (must fail without sending wrong provider's key):
+# Cross-host & scheme key isolation tests (must fail without sending wrong provider's key or over http://):
 OUT4="$(env -u VIDEO_API_KEY -u OPENAI_API_KEY OPENROUTER_API_KEY=or-secret VIDEO_API_BASE=http://127.0.0.1:1/v1 python3 -B "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" 2>&1)"; RC4=$?
 OUT5="$(env -u VIDEO_API_KEY -u OPENAI_API_KEY OPENROUTER_API_KEY=or-secret VIDEO_API_BASE=https://evil.example/openrouter.ai/v1 python3 -B "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" 2>&1)"; RC5=$?
 OUT6="$(env -u VIDEO_API_KEY -u OPENROUTER_API_KEY -u VIDEO_API_BASE OPENAI_API_KEY=oai-secret python3 -B "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" 2>&1)"; RC6=$?
 OUT7="$(env -u VIDEO_API_KEY -u OPENAI_API_KEY OPENROUTER_API_KEY=or-secret VIDEO_API_BASE=https://api.openai.com/v1 python3 -B "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" 2>&1)"; RC7=$?
+OUT_HTTP_OR="$(env -u VIDEO_API_KEY -u OPENAI_API_KEY OPENROUTER_API_KEY=or-secret VIDEO_API_BASE=http://openrouter.ai/api/v1 python3 -B "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" 2>&1)"; RC_HTTP_OR=$?
+OUT_HTTP_OAI="$(env -u VIDEO_API_KEY -u OPENROUTER_API_KEY OPENAI_API_KEY=oai-secret VIDEO_API_BASE=http://api.openai.com/v1 python3 -B "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" 2>&1)"; RC_HTTP_OAI=$?
 set -e
-[[ $RC1 -ne 0 && $RC2 -ne 0 && $RC3 -ne 0 && $RC4 -ne 0 && $RC5 -ne 0 && $RC6 -ne 0 && $RC7 -ne 0 ]] || die "analyze-video.py validation failed ($RC1/$RC2/$RC3/$RC4/$RC5/$RC6/$RC7)"
+[[ $RC1 -ne 0 && $RC2 -ne 0 && $RC3 -ne 0 && $RC4 -ne 0 && $RC5 -ne 0 && $RC6 -ne 0 && $RC7 -ne 0 && $RC_HTTP_OR -ne 0 && $RC_HTTP_OAI -ne 0 ]] || die "analyze-video.py validation failed ($RC1/$RC2/$RC3/$RC4/$RC5/$RC6/$RC7/$RC_HTTP_OR/$RC_HTTP_OAI)"
 assert_contains "$OUT" "file not found"
 assert_contains "$OUT2" "VIDEO_API_KEY"
 assert_contains "$OUT3" "--max-mb"
-assert_contains "$OUT4" "VIDEO_API_KEY"
-assert_contains "$OUT5" "VIDEO_API_KEY"
+assert_contains "$OUT4" "http://127.0.0.1"
+assert_contains "$OUT5" "https://evil.example"
 assert_contains "$OUT6" "OPENROUTER_API_KEY"
 assert_contains "$OUT7" "OPENAI_API_KEY"
+assert_contains "$OUT_HTTP_OR" "VIDEO_API_KEY"
+assert_contains "$OUT_HTTP_OR" "http://openrouter.ai"
+assert_contains "$OUT_HTTP_OAI" "VIDEO_API_KEY"
+assert_contains "$OUT_HTTP_OAI" "http://api.openai.com"
+# Local loopback HTTP server tests: explicit VIDEO_API_KEY works on http://127.0.0.1,
+# and non-JSON HTTP-200 / message:null fail cleanly with Error: and zero traceback:
+python3 -B - "$REPO_ROOT/scripts/analyze-video.py" "$TMP/empty.mp4" <<'PY'
+import http.server, json, os, subprocess, sys, threading
+
+script, video = sys.argv[1:3]
+seen_auth = []
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if n:
+            self.rfile.read(n)
+        seen_auth.append(self.headers.get("Authorization"))
+        if self.path.startswith("/ok/"):
+            body = json.dumps({"choices": [{"message": {"content": "loopback video ok"}}]}).encode()
+            ctype = "application/json"
+        elif self.path.startswith("/html/"):
+            body = b"<html><body>502 proxy page with 200 status</body></html>"
+            ctype = "text/html"
+        elif self.path.startswith("/nullmsg/"):
+            body = json.dumps({"choices": [{"message": None}]}).encode()
+            ctype = "application/json"
+        else:
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+try:
+    base_env = {k: v for k, v in os.environ.items() if k not in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "VIDEO_API_KEY", "VIDEO_API_BASE")}
+    env_ok = {**base_env, "VIDEO_API_BASE": f"http://127.0.0.1:{port}/ok/v1", "VIDEO_API_KEY": "explicit-local-key"}
+    r_ok = subprocess.run([sys.executable, "-B", script, video], env=env_ok, capture_output=True, text=True)
+    assert r_ok.returncode == 0, f"expected ok, got {r_ok.returncode}: {r_ok.stderr}"
+    assert r_ok.stdout.strip() == "loopback video ok", r_ok.stdout
+    assert seen_auth[-1] == "Bearer explicit-local-key", seen_auth
+
+    env_html = {**base_env, "VIDEO_API_BASE": f"http://127.0.0.1:{port}/html/v1", "VIDEO_API_KEY": "explicit-local-key"}
+    r_html = subprocess.run([sys.executable, "-B", script, video], env=env_html, capture_output=True, text=True)
+    assert r_html.returncode != 0, "expected non-JSON HTTP-200 failure"
+    assert "Error:" in r_html.stderr and "Traceback" not in r_html.stderr, r_html.stderr
+
+    env_null = {**base_env, "VIDEO_API_BASE": f"http://127.0.0.1:{port}/nullmsg/v1", "VIDEO_API_KEY": "explicit-local-key"}
+    r_null = subprocess.run([sys.executable, "-B", script, video], env=env_null, capture_output=True, text=True)
+    assert r_null.returncode != 0, "expected message:null failure"
+    assert "Error:" in r_null.stderr and "Traceback" not in r_null.stderr, r_null.stderr
+finally:
+    srv.shutdown()
+    srv.server_close()
+PY
 # Compress failure error reporting (no misleading 0.0 MB when all ffmpeg passes fail):
 AV_MOCK="$TMP/av_mock"; mkdir -p "$AV_MOCK"
 cat > "$AV_MOCK/ffmpeg" <<'SH'
@@ -1016,7 +1163,24 @@ set -e
 [[ $RC_DL -eq 22 ]] || die "failed download should preserve curl exit 22, got $RC_DL"
 [[ -z "$(find "$TR_DIR/tmp-fail" -mindepth 1 -print -quit)" ]] || die "failed download leaked TMP_DIR"
 [[ -z "$(find "$TR_DIR/xdg" -name '*.tmp.*' -print -quit)" ]] || die "failed download leaked partial TMP_MODEL"
-ok "transcribe: bash -n, --help, arg validation, no implicit nix, whisper-cli & py-whisper basenames + zero temp/model leaks"
+
+# 6d. Nonexistent --model /bad/path/model.bin fails fast before ffmpeg conversion
+TR_FASTFAIL="$TR_DIR/bin-fastfail"; mkdir -p "$TR_FASTFAIL" "$TR_DIR/tmp-fastfail"
+for tool in bash env dirname basename mkdir mktemp rm mv cat printf uname; do
+  ln -s "$(command -v "$tool")" "$TR_FASTFAIL/$tool"
+done
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TR_FASTFAIL/whisper-cli"
+printf '#!/usr/bin/env bash\necho "FFMPEG_SHOULD_NOT_RUN" >&2; exit 99\n' > "$TR_FASTFAIL/ffmpeg"
+chmod +x "$TR_FASTFAIL/whisper-cli" "$TR_FASTFAIL/ffmpeg"
+set +e
+OUT_BADM="$(TMPDIR="$TR_DIR/tmp-fastfail" PATH="$TR_FASTFAIL" "$REPO_ROOT/scripts/transcribe" --model /bad/path/model.bin -o "$TR_DIR/out-cpp" "$TR_MP4" 2>&1)"
+RC_BADM=$?
+set -e
+[[ $RC_BADM -ne 0 ]] || die "transcribe succeeded with nonexistent --model /bad/path/model.bin"
+assert_contains "$OUT_BADM" "Whisper model file not found"
+assert_not_contains "$OUT_BADM" "FFMPEG_SHOULD_NOT_RUN"
+[[ -z "$(find "$TR_DIR/tmp-fastfail" -mindepth 1 -print -quit)" ]] || die "fast-fail model path leaked TMP_DIR"
+ok "transcribe: bash -n, --help, arg validation, no implicit nix, fast-fail bad model path, whisper-cli & py-whisper basenames + zero temp/model leaks"
 
 say ""
 say "ALL $CASES CASES PASSED"

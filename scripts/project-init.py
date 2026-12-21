@@ -115,7 +115,7 @@ def update_gitignore(project_path: Path, dry_run: bool) -> bool:
         return False
     gi = project_path / ".gitignore"
     text = gi.read_text(encoding="utf-8") if gi.exists() else ""
-    if {".agents/", ".agents"} & {line.strip() for line in text.splitlines()}:
+    if {".agents/", ".agents", "/.agents/", "/.agents"} & {line.strip() for line in text.splitlines()}:
         return False
     if not dry_run:
         prefix = "" if not text or text.endswith("\n") else "\n"

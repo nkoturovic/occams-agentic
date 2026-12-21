@@ -29,6 +29,7 @@ Projects may mirror this with a root `AGENTS.md` plus a gitignored `.agents/` wo
 - **Wiki is strictly on-demand:** Read `~/.agents/wiki/index.md` or project pages only when cross-session or cross-project context actually helps. Never perform mandatory session-start wiki reads inside bounded subagents or strict-scope repositories.
 - **Skim `log.md` lightly:** When recent history is needed, read only the top ~80 lines of `wiki/log.md` (newest-first).
 - **`raw/` is immutable:** Read from `wiki/raw/`, never edit or delete source files (except `git clone`/`git pull` in `repos/`).
+- Record durable outcomes in `wiki/log.md` and update `wiki/index.md` only when wiki maintenance is part of the task or requested by the user.
 - **No unasked scaffolding / `legacy-frozen` guard:** Never auto-create `.agents/` or run `project-init.py` unless the user asks. Never modify tracked or `legacy-frozen` `.agents/` trees inside repositories.
 - **Follow the 7 principles** (`~/.agents/conventions/principles.md`): Context First, Think Before Coding, Simplicity First, Surgical Changes, Goal-Driven Execution, Commit to Decisions, and Anti-Loop Guard.
 
@@ -44,4 +45,3 @@ Before committing or merging non-trivial changes (unless the active project or h
 
 - Never write secrets, API keys, bearer tokens, or private keys into tracked files, logs, wiki pages, or commit messages.
 - Never add AI-attribution trailers (`Co-Authored-By`, `Generated-by`, etc.) to commits or PRs unless a repository explicitly requires them.
-- Record durable outcomes in `wiki/log.md` and update `wiki/index.md` only when wiki maintenance is part of the task or requested by the user.

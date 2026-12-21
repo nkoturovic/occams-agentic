@@ -2,9 +2,9 @@
 """Lint a Karpathy-style LLM wiki (stdlib-only Python 3).
 
 Checks:
-- Dead wikilinks (bare [[slug]] never resolves against raw/; [[raw/...]] & [[log]] valid)
+- Dead & ambiguous wikilinks (bare [[slug]] never resolves against raw/; [[raw/...]] & [[log]] valid)
 - Orphan pages & index coverage
-- Frontmatter created/updated ISO dates, valid type: enum, and related: list/slugs
+- Frontmatter created/updated ISO dates, valid type: enum, related: list/slugs, and raw/ sources:
 - Unexpected vault root junk directories (e.g., Clippings/, Untitled/)
 - Missing project paths & stale project pages vs git HEAD
 """
@@ -187,6 +187,11 @@ def lint_wiki(wiki_root: Path) -> list[Finding]:
             ok, resolved = resolve_link(target, wiki_root, aliases)
             if not ok:
                 findings.append(Finding("warning", "dead-link", f"{src_rel} -> [[{target}]]"))
+            elif len(resolved) > 1:
+                candidates = ", ".join(sorted(rp.relative_to(wiki_root).as_posix() for rp in resolved))
+                findings.append(
+                    Finding("warning", "ambiguous-link", f"{src_rel} -> [[{target}]] matches multiple pages: {candidates}")
+                )
             for rp in resolved:
                 rkey = page_keys.get(rp)
                 if rkey and rkey != src_key:
@@ -258,6 +263,24 @@ def lint_wiki(wiki_root: Path) -> list[Finding]:
                             Finding("warning", "broken-related-slug", f"Unresolved related slug ({item!r}) in {rel.as_posix()}")
                         )
         sources = fm.get("sources")
+        source_items = sources if isinstance(sources, list) else ([sources] if isinstance(sources, str) and sources.strip() else [])
+        for item in source_items:
+            if not isinstance(item, str):
+                continue
+            src_ref = item.strip()
+            if src_ref.startswith("[[") and src_ref.endswith("]]"):
+                src_ref = src_ref[2:-2].split("|", 1)[0].split("#", 1)[0].strip()
+            if "://" in src_ref:
+                continue
+            if src_ref.startswith("raw/"):
+                target = src_ref.rstrip("/")
+                if not target.startswith("raw/"):
+                    target = src_ref
+                ok, _ = resolve_link(target, wiki_root, aliases)
+                if not ok:
+                    findings.append(
+                        Finding("warning", "broken-source", f"Broken source reference ({item!r}) in {rel.as_posix()}")
+                    )
         has_sources = bool(sources) if isinstance(sources, list) else bool(str(sources or "").strip("[] "))
         if not (has_sources or "## Related" in txt or "## References" in txt or "[ref:" in txt):
             findings.append(Finding("info", "traceability", f"No source attribution in {rel.as_posix()}"))

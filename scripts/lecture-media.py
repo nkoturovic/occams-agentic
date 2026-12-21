@@ -67,11 +67,11 @@ def pick_h264_encoder(crf: int) -> list[str]:
 
 def detect_scene_ts(video: Path, threshold: float, min_gap: float = 3.0) -> list[float]:
     res = subprocess.run(
-        ["ffmpeg", "-i", str(video), "-vf", f"select='gt(scene,{threshold})',showinfo", "-f", "null", "-"],
+        ["ffmpeg", "-hide_banner", "-i", str(video), "-vf", f"select='gt(scene,{threshold})',showinfo", "-f", "null", "-"],
         capture_output=True, text=True,
     )
     if res.returncode != 0:
-        die(f"ffmpeg scene detect failed: {res.stderr.strip()[:200]}")
+        die(f"ffmpeg scene detect failed: {res.stderr.strip()[-300:]}")
     pts = [float(m.group(1)) for line in res.stderr.splitlines() if (m := re.search(r"pts_time:([0-9.]+)", line))]
     if not pts or pts[0] > 1.0:
         pts.insert(0, 0.0)
@@ -363,6 +363,7 @@ def extract_bounded_clip(video: Path, start: float, end: float, out: Path, max_m
     if r1.returncode == 0 and out.exists() and 0 < out.stat().st_size <= max_bytes:
         return "ok", out
 
+    last_ok = False
     for height, fps in ((720, 0.75), (640, 0.5), (480, 0.3)):
         out.unlink(missing_ok=True)
         cmd = [
@@ -371,9 +372,10 @@ def extract_bounded_clip(video: Path, start: float, end: float, out: Path, max_m
             "-c:a", "aac", "-ac", "1", "-b:a", "48k", str(out),
         ]
         res = subprocess.run(cmd, capture_output=True)
-        if res.returncode == 0 and out.exists() and 0 < out.stat().st_size <= max_bytes:
+        last_ok = res.returncode == 0
+        if last_ok and out.exists() and 0 < out.stat().st_size <= max_bytes:
             return "re_encoded", out
-    if out.exists() and out.stat().st_size > max_bytes:
+    if last_ok and out.exists() and out.stat().st_size > max_bytes:
         return "oversize", out
     out.unlink(missing_ok=True)
     return "error", None
