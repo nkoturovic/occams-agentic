@@ -10,7 +10,8 @@ FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
 
 
-def strip_code(text: str) -> str:
+def unfenced(text: str) -> list[str]:
+    """The lines of a Markdown text outside its fenced code blocks."""
     out: list[str] = []
     fence_char, fence_len = "", 0
     for line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
@@ -25,8 +26,12 @@ def strip_code(text: str) -> str:
             if marker[0] == "~" or "`" not in info:
                 fence_char, fence_len = marker[0], len(marker)
                 continue
-        out.append(INLINE_CODE_RE.sub("", line))
-    return "\n".join(out)
+        out.append(line)
+    return out
+
+
+def strip_code(text: str) -> str:
+    return "\n".join(INLINE_CODE_RE.sub("", line) for line in unfenced(text))
 
 
 def slugify(name: str) -> str:
@@ -79,7 +84,7 @@ def legacy_or_tracked_agents(project_path: Path) -> str | None:
 
 def recorded_path(page: Path) -> str | None:
     """What the `- Path:` line of a wiki page says, made canonical when it is a path. Any other text still means the page is spoken for."""
-    text = page.read_text(encoding="utf-8", errors="ignore")
+    text = "\n".join(unfenced(page.read_text(encoding="utf-8", errors="ignore")))  # a path in an example claims nothing
     for m in re.finditer(r"^-[ \t]*\*{0,2}Path(:?)\*{0,2}(:?)[ \t]*(\S[^\n]*)$", text, flags=re.MULTILINE):
         quoted = re.match(r"`([^`]+)`(?!\S)", m.group(3))
         if quoted or m.group(1) or m.group(2):

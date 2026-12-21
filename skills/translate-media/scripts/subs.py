@@ -70,12 +70,11 @@ def output_path(raw: str | Path, *inputs: Path | None) -> Path:
     return out
 
 
-def put(tmp: Path, out: Path) -> None:
-    """Rename a finished temporary file over `out`, whose permissions stay as they were if it exists."""
+def match_mode(tmp: Path, out: Path) -> None:
+    """Give a finished temporary file the permissions of the file it will replace, or those of a new one."""
     umask = os.umask(0o022)
     os.umask(umask)
     os.chmod(tmp, stat.S_IMODE(out.stat().st_mode) if out.exists() else 0o666 & ~umask)
-    os.replace(tmp, out)
 
 
 @contextlib.contextmanager
@@ -86,9 +85,44 @@ def replacing(out: Path):
     os.close(fd)
     try:
         yield Path(raw)
-        put(Path(raw), out)
+        match_mode(Path(raw), out)
+        os.replace(raw, out)
     finally:
         Path(raw).unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def replacing_all(out: Path, old: list[Path]):
+    """A temporary directory inside `out`. On success its files take the place of `old`, all of them or none: after a failure the
+    old files are back where they were, and if even that fails they stay in the temporary directory, which the error names."""
+    tmp = Path(tempfile.mkdtemp(prefix=".split.tmp.", dir=str(out)))
+    fresh, aside = tmp / "new", tmp / "old"
+    try:
+        fresh.mkdir()
+        aside.mkdir()
+        yield fresh
+        files = sorted(fresh.iterdir())
+        for path in files:
+            match_mode(path, out / path.name)
+        try:
+            for path in old:
+                os.replace(path, aside / path.name)
+            for path in files:
+                os.replace(path, out / path.name)
+        except BaseException:
+            for path in files:
+                if not path.exists():  # already moved into place
+                    (out / path.name).unlink(missing_ok=True)
+            for path in list(aside.iterdir()):
+                with contextlib.suppress(OSError):
+                    os.replace(path, out / path.name)
+            raise
+    except BaseException as e:
+        if aside.is_dir() and any(aside.iterdir()):
+            die(f"{str(e) or type(e).__name__}; the previous files could not be put back: they are in {aside}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def write_text(out: Path, text: str) -> None:
@@ -231,26 +265,20 @@ def cmd_split(a: argparse.Namespace) -> int:
     if out.exists() and not out.is_dir():
         die(f"--out is not a directory: {out}")
     out.mkdir(parents=True, exist_ok=True)
-    stale = [p for p in out.iterdir() if re.fullmatch(r"\d+\.txt", p.name)]
-    for path in (*stale, out / "index.json"):
+    old = [p for p in out.iterdir() if re.fullmatch(r"\d+\.txt|index\.json", p.name)]
+    for path in old:
         output_path(path, source, *(Path(p) for p in (a.brief, a.outline) if p))
     width, passages = max(2, len(str(len(firsts)))), []
-    with tempfile.TemporaryDirectory(prefix=".split.tmp.", dir=str(out)) as tmp:  # everything is written before anything old goes
+    with replacing_all(out, old) as tmp:
         for n, (lo, hi) in enumerate(zip(firsts, [*firsts[1:], len(cues)]), 1):
             title = titles.get(lo, "")
             head = f"# Passage {n} of {len(firsts)} · {clock(cues[lo][0])}–{clock(cues[hi - 1][1])}" + (f" · {title}" if title else "")
             context = [f"~{i + 1}| {texts[i]}" for i in range(max(0, lo - 3), lo)]  # the lines before, for continuity only
             name = f"{n:0{width}d}.txt"
-            (Path(tmp) / name).write_text("\n".join([head, *context, *(f"{i + 1}| {texts[i]}" for i in range(lo, hi))]) + "\n", encoding="utf-8")
+            (tmp / name).write_text("\n".join([head, *context, *(f"{i + 1}| {texts[i]}" for i in range(lo, hi))]) + "\n", encoding="utf-8")
             passages.append({"id": n, "file": name, "first": lo + 1, "last": hi, "start_time": clock(cues[lo][0]), "end_time": clock(cues[hi - 1][1]), "title": title})
-        (Path(tmp) / "index.json").write_text(json.dumps({"subtitles": str(source), "cues": len(cues), "passages": passages}, indent=2, ensure_ascii=False) + "\n",
-                                              encoding="utf-8")
-        new = [*(p["file"] for p in passages), "index.json"]
-        for name in new:
-            put(Path(tmp) / name, out / name)
-    for path in stale:
-        if path.name not in new:
-            path.unlink()
+        (tmp / "index.json").write_text(json.dumps({"subtitles": str(source), "cues": len(cues), "passages": passages}, indent=2, ensure_ascii=False) + "\n",
+                                        encoding="utf-8")
     for p in passages:
         print(f"{p['file']}  {p['start_time']}-{p['end_time']}  cues {p['first']}-{p['last']}  {p['title']}".rstrip())
     return 0
