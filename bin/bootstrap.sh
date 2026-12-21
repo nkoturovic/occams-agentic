@@ -151,18 +151,18 @@ def real_dir(base: Path, rel: str) -> Path | None:
     return base
 
 
-def wired(repo: Path, ah: Path, managed: dict[str, str]) -> list[tuple[str, Path]]:
-    """What install put into harness directories, for --uninstall to take back: a symlink that resolves to a managed
-    file or skill inside AGENTS_HOME, or a copy-mode file still identical to the managed one. Anything else is the user's."""
+def wired(harnesses: dict[str, dict], ah: Path, managed: dict[str, str]) -> list[tuple[str, Path]]:
+    """What install put into harness directories for these managed files, to take back when they go: a symlink that resolves
+    to the file or its skill inside AGENTS_HOME, or a copy-mode file still identical to it. Anything else is the user's."""
     home, out = os.environ.get("HOME", ""), []
     if not home or str(ah) != os.path.realpath(str(Path(os.path.expanduser(home)) / ".agents")):
         return out
     prompts = sorted(rel for rel in managed if re.fullmatch(r"prompts/[^/]+\.md", rel))
     skills = sorted({rel.split("/")[1] for rel in managed if re.fullmatch(r"skills/[^/]+/SKILL\.md", rel)})
-    for h in load_harnesses(repo / "harnesses.json", ah / "harnesses.json").values():
+    for h in harnesses.values():
         root = real_dir(Path(os.path.expanduser(home)), h["dir"])
         if not root: continue
-        pairs = [(root / h["instructions"], "AGENTS.md")] if "instructions" in h else []
+        pairs = [(root / h["instructions"], "AGENTS.md")] if "instructions" in h and "AGENTS.md" in managed else []
         if "prompts" in h and (pdir := real_dir(root, h["prompts"])): pairs += [(pdir / Path(rel).name, rel) for rel in prompts]
         if "skills" in h and (sdir := real_dir(root, h["skills"])): pairs += [(sdir / sk, f"skills/{sk}") for sk in skills]
         for dest, rel in pairs:
@@ -176,7 +176,7 @@ def run_uninstall(repo: Path, ah: Path, mdir: Path, mfile: Path, args: argparse.
     dry_run = args.dry_run
     state, _, managed = read_manifest(mfile)
     if state != "ok": die(f"cannot uninstall: manifest is {state} — refusing to delete without a valid v2 manifest")
-    home_s, problems, plan = str(ah), [], []
+    home_s, problems, plan, edited = str(ah), [], [], []
     for rel in sorted(managed):
         dest = ah / rel
         if not valid_key(rel): problems.append(f"malformed entry: {rel!r}")
@@ -184,7 +184,8 @@ def run_uninstall(repo: Path, ah: Path, mdir: Path, mfile: Path, args: argparse.
         elif (sa := symlink_ancestor(ah, rel)): problems.append(f"symlinked ancestor {sa!r} for {rel!r}")
         else:
             k, _ = lstat_mode(dest)
-            if k in ("link", "reg"): plan.append(("link" if k == "link" else "file", rel, dest))
+            if k == "reg" and sha256_file(dest) != managed[rel]: edited.append(rel)
+            elif k in ("link", "reg"): plan.append(("link" if k == "link" else "file", rel, dest))
             elif k != "missing": problems.append(f"not a regular file/symlink ({k}): {rel!r}")
     if problems:
         for pr in problems: print(f"refusing: {pr}", file=sys.stderr)
@@ -196,9 +197,10 @@ def run_uninstall(repo: Path, ah: Path, mdir: Path, mfile: Path, args: argparse.
         if str(ah) != os.path.realpath(str(default_ah)):
             print(f"  skipping harness unwiring (custom AGENTS_HOME != {default_ah})")
         else:
-            links = wired(repo, ah, managed)
+            links = wired(load_harnesses(repo / "harnesses.json", ah / "harnesses.json"), ah, managed)
+    if dry_run: print("Mode: dry-run uninstall — plan only; nothing will be deleted")
+    for rel in edited: print(f"KEEP: {rel} (edited since install)")
     if dry_run:
-        print("Mode: dry-run uninstall — plan only; nothing will be deleted")
         for kind, rel, _ in plan: print(f"REMOVE: {kind} {rel}")
         for kind, dest in links: print(f"REMOVE: {kind} {dest}")
         print("REMOVE: .occams-agentic/ (manifest and backups)")
@@ -220,7 +222,7 @@ def run_uninstall(repo: Path, ah: Path, mdir: Path, mfile: Path, args: argparse.
         except OSError as e:
             print(f"WARNING: could not remove {dest}: {e}", file=sys.stderr)
     shutil.rmtree(mdir)
-    print("removed .occams-agentic/ (manifest and backups)\nUninstall complete (wiki/, repos/, scratch/, and unmanaged files preserved).")
+    print("removed .occams-agentic/ (manifest and backups)\nUninstall complete (wiki/, repos/, scratch/, edited and unmanaged files preserved).")
     return 0
 
 
@@ -379,35 +381,38 @@ class Bootstrap:
             self.new_managed[rel] = shash
 
     def prune(self) -> None:
+        gone: dict[str, str] = {}
+        dirs: set[str] = set()
         for rel in sorted(self.old_managed):
             if rel in self.src_path: continue
             if (sa := symlink_ancestor(self.ah, rel)):
                 self.warn(f"PRUNE skipped: {rel} — ancestor '{sa}' is a symlink; not traversing"); continue
             dest = self.ah / rel
             k, _ = lstat_mode(dest)
-            if k == "missing": continue
             if k in ("notdir", "dir", "other"):
                 self.warn(f"PRUNE skipped: {rel} ({'not a directory ancestor' if k == 'notdir' else 'directory' if k == 'dir' else 'special file'})"); continue
+            gone[rel] = self.old_managed[rel]
+            if k == "missing": continue
             if k == "link":
                 print(f"PRUNE: {rel} (symlink; link removed, target untouched)"); self.backup(rel)
             elif sha256_file(dest) == self.old_managed[rel]:
                 print(f"PRUNE: {rel} (unmodified)")
             else:
                 print(f"PRUNE: {rel} (user-modified — backed up first)"); self.backup(rel)
+            if not self.args.dry_run:
+                os.unlink(dest)
+                dirs.update(d.as_posix() for d in Path(rel).parents if len(d.parts) > 1)  # never a section root
+            self.c["prunes"] += 1
+        for kind, dest in wired(self.harnesses, self.ah, gone):  # what the dropped files left in harness directories
+            print(f"PRUNE: harness {kind} {dest}")
             if not self.args.dry_run: os.unlink(dest)
             self.c["prunes"] += 1
-            if not self.args.dry_run:
-                cur = str(Path(rel).parent)
-                while cur not in (".", "", "skills", "scripts", "conventions", "prompts"):
-                    abs_d = self.ah / cur
-                    if lstat_mode(abs_d)[0] != "dir": break
-                    try:
-                        abs_d.rmdir(); print(f"  rmdir: {cur}/ (empty)")
-                    except OSError:
-                        if not any(m.startswith(cur + "/") for m in self.new_managed):
-                            self.warn(f"retained {cur}/ — unmanaged files remain (not touched)", f"rm:{cur}")
-                        break
-                    cur = str(Path(cur).parent)
+        for cur in sorted(dirs, key=lambda d: d.count("/"), reverse=True):  # deepest first, now that every dropped file is gone
+            try:
+                (self.ah / cur).rmdir(); print(f"  rmdir: {cur}/ (empty)")
+            except OSError:
+                if not any(m.startswith(cur + "/") for m in self.new_managed):
+                    self.warn(f"retained {cur}/ — unmanaged files remain (not touched)", "rm:" + "/".join(cur.split("/")[:2]))
 
     def wire_harnesses(self) -> None:
         home_s = os.environ.get("HOME", "")
@@ -483,7 +488,9 @@ class Bootstrap:
                 root = root / part
                 kind = lstat_mode(root)[0]
                 if kind != "dir": break
-            if kind == "missing": continue  # harness not installed: never create its directory
+            if kind == "missing":  # harness not installed: never create its directory
+                if name in self.opted: self.warn(f"{label}: {root} does not exist — nothing wired")
+                continue
             header()
             if kind != "dir": self.warn(f"{label}: {root} is not a real directory — skipped"); continue
             copy = bool(h.get("copy"))  # e.g. Octet opens its files with O_NOFOLLOW: regular files, never symlinks
@@ -584,7 +591,8 @@ class Bootstrap:
                 "unsupported": "unsupported manifest_version detected — nothing will be pruned this run; a v2 manifest will be written",
                 "corrupt": "manifest is unreadable or contains illegal entries — nothing will be pruned this run; a fresh v2 manifest will be written",
             }
-            if state in notices: print(f"NOTICE: {notices[state]}", file=sys.stderr)
+            fresh = state == "missing" and not self.ah.exists()  # a first install: no existing files to warn about
+            if state in notices and not fresh: print(f"NOTICE: {notices[state]}", file=sys.stderr)
             self.src_path["AGENTS.md"] = self.repo / "AGENTS.md"
             for entry in sorted((self.repo / "skills").iterdir()):
                 if entry.is_dir() and not entry.is_symlink():
@@ -617,7 +625,7 @@ class Bootstrap:
                 if rel.startswith("skills/") and (self.ah / "skills" / (sk := rel.split("/", 2)[1])).is_symlink():
                     self.warn(f"skills/{sk} is a symlink — skipping this skill (target untouched; not claimed in manifest)", f"sk:{sk}"); continue
                 self.install_file(rel, self.src_path[rel])
-            print(f"\n=== {'Pruning files dropped from source' if state == 'ok' else f'Pruning disabled this run (manifest: {state})'} ===")
+            if not fresh: print(f"\n=== {'Pruning files dropped from source' if state == 'ok' else f'Pruning disabled this run (manifest: {state})'} ===")
             if state == "ok": self.prune()
             self.wire_harnesses()
             print(); self.bootstrap_wiki(); self.sync_backup_modes(rotate=True)
@@ -644,7 +652,7 @@ def main() -> int:
     for flag, h in (
         ("--update", "Alias for install (idempotent in-place update)"),
         ("--dry-run", "Print planned actions; write nothing"),
-        ("--uninstall", "Remove managed files, .occams-agentic/, and the harness links to them (keeps wiki/repos/scratch)"),
+        ("--uninstall", "Remove managed files, .occams-agentic/, and the harness links to them (keeps files you edited and wiki/repos/scratch)"),
         ("--force", "Overwrite conflicting harness files (backing up first)"),
         ("--no-wiki", "Skip install-once wiki template bootstrap"),
         ("--no-harness", "Leave harness directories alone: no wiring on install, no unlinking on uninstall"),

@@ -114,7 +114,8 @@ EXPECTED_MANAGED = [
 def test_bootstrap() -> None:
     # 1. Fresh install
     _, src, home, ah = new_case("fresh")
-    bs(src, home, ah)
+    out = bs(src, home, ah)
+    assert "NOTICE" not in out and "Pruning" not in out and "WARN" not in out, out  # nothing to be alarmed about on a first install
     assert (ah / "AGENTS.md").read_text() == (src / "AGENTS.md").read_text()
     assert (ah / "skills/alpha/.hiddenrc").is_file() and (ah / "skills/alpha/nested/deep.md").is_file()
     assert os.access(ah / "scripts/tool-a.sh", os.X_OK) and not os.access(ah / "scripts/tool-b.sh", os.X_OK)
@@ -141,7 +142,7 @@ def test_bootstrap() -> None:
     _, src, home, ah = new_case("custom-unmanaged")
     (ah / "skills/user-skill").mkdir(parents=True); (ah / "skills/user-skill/SKILL.md").write_text("mine\n")
     (ah / "skills/alpha").mkdir(parents=True); (ah / "skills/alpha/stray.txt").write_text("stray\n")
-    bs(src, home, ah)
+    assert "NOTICE: no manifest found" in bs(src, home, ah)
     with (ah / "skills/beta/SKILL.md").open("a") as fh: fh.write("user edit\n")
     out = bs(src, home, ah)
     assert "UPDATE: skills/beta/SKILL.md" in out and "BACKUP: skills/beta/SKILL.md" in out
@@ -325,12 +326,16 @@ def test_bootstrap() -> None:
     _, src, home, ah = new_case("uninstall")
     bs(src, home, ah)
     (ah / "skills/user-own").mkdir(parents=True); (ah / "skills/user-own/SKILL.md").write_text("keep\n")
+    with (ah / "conventions/principles.md").open("a") as fh: fh.write("my rule\n")  # edited since install: the user's now
     snap_pre = snapshot(ah)
-    assert "REMOVE: file AGENTS.md" in bs(src, home, ah, "--uninstall", "--dry-run")
+    plan = bs(src, home, ah, "--uninstall", "--dry-run")
+    assert "REMOVE: file AGENTS.md" in plan and "KEEP: conventions/principles.md" in plan and "REMOVE: file conventions/principles.md" not in plan
     assert snapshot(ah) == snap_pre
-    assert "removed file AGENTS.md" in bs(src, home, ah, "--uninstall")
-    assert not (ah / "AGENTS.md").exists() and not (ah / ".occams-agentic").exists()
+    out = bs(src, home, ah, "--uninstall")
+    assert "removed file AGENTS.md" in out and "KEEP: conventions/principles.md" in out
+    assert not (ah / "AGENTS.md").exists() and not (ah / ".occams-agentic").exists() and not (ah / "scripts").exists()
     assert (ah / "wiki/index.md").is_file() and (ah / "skills/user-own/SKILL.md").is_file()
+    assert (ah / "conventions/principles.md").read_text() == "principles v1\nmy rule\n"
     case, src, home, ah = new_case("uninstall-hostile")
     bs(src, home, ah)
     out_dir = case / "outside"; out_dir.mkdir(); (case / "v.txt").write_text("v\n")
@@ -339,7 +344,7 @@ def test_bootstrap() -> None:
     (ah / ".occams-agentic/manifest.json").write_text(json.dumps(mf))
     assert "escapes home" in bs(src, home, ah, "--uninstall", expect_ok=False)
     assert (ah / "AGENTS.md").is_file() and (out_dir / "file").is_symlink() and (case / "v.txt").read_text() == "v\n"
-    ok("bootstrap --uninstall: dry-run, real (preserves user data), hostile all-or-nothing refusal")
+    ok("bootstrap --uninstall: dry-run, real (preserves user data and edited files), hostile all-or-nothing refusal")
 
     # 12. Multi-harness wiring, --no-wiki, --no-harness, --claude, --force, Octet O_NOFOLLOW!
     case, src, home, ah = new_case("harnesses")
@@ -617,6 +622,7 @@ def test_harness_registry() -> None:
     out = bs(src, home, ah, "--no-wiki", "--with", "zed")
     assert (home / ".zed/AGENTS.md").is_symlink() and all(tok in out for tok in ("SKIP: Acme (", "SKIP: Acme prompt (", "SKIP: Acme skill ("))
     assert "unknown harness nope" in bs(src, home, ah, "--no-wiki", "--with", "nope", expect_ok=False)
+    assert "WARN: Claude Code: " in bs(src, home, ah, "--no-wiki", "--with", "claude") and not (home / ".claude").exists()  # asked for, but not there
     # Whatever already sits where a skill link would go is never replaced, even with --force
     (acme / "skills/beta").unlink(); (acme / "skills/beta").mkdir(); (acme / "skills/beta/mine.md").write_text("mine\n")
     out = bs(src, home, ah, "--no-wiki", "--force")
@@ -649,6 +655,25 @@ def test_harness_registry() -> None:
     _, src3, home3, ah3 = new_case("unwire-keep"); (home3 / ".codex").mkdir()  # --no-harness leaves harness directories alone
     bs(src3, home3, ah3, "--no-wiki"); bs(src3, home3, ah3, "--uninstall", "--no-harness")
     assert (home3 / ".codex/AGENTS.md").is_symlink() and not (ah3 / "AGENTS.md").exists()
+    # A prompt or skill dropped from the source takes its harness links and unedited copies along, in opt-in harnesses too;
+    # an edited copy and the user's own links stay, and a skill with subdirectories goes without a false "retained" warning
+    _, src4, home4, ah4 = new_case("dropped")
+    (src4 / "prompts").mkdir()
+    for name in ("gone", "edited", "kept"): (src4 / f"prompts/{name}.md").write_text(f"---\ndescription: {name}\n---\nbody\n")
+    for d in (".claude", ".octet"): (home4 / d).mkdir()
+    bs(src4, home4, ah4, "--no-wiki", "--with", "claude")
+    cl4, ox4 = home4 / ".claude", home4 / ".octet/prompts"
+    with (ox4 / "edited.md").open("a") as fh: fh.write("mine\n")
+    os.symlink(home4 / "nowhere", cl4 / "skills/own")
+    shutil.rmtree(src4 / "skills/alpha"); (src4 / "prompts/gone.md").unlink(); (src4 / "prompts/edited.md").unlink()
+    dropped = [cl4 / "skills/alpha", cl4 / "commands/gone.md", cl4 / "commands/edited.md", ox4 / "gone.md"]
+    snap = snapshot(home4)
+    plan = bs(src4, home4, ah4, "--no-wiki", "--dry-run")
+    assert snapshot(home4) == snap and all(f"PRUNE: harness {'copy' if p.parent == ox4 else 'link'} {p}" in plan for p in dropped), plan
+    out = bs(src4, home4, ah4, "--no-wiki")
+    assert not [p for p in dropped if os.path.lexists(p)] and not (ah4 / "skills/alpha").exists() and "retained" not in out, out
+    assert (cl4 / "skills/own").is_symlink() and (ox4 / "edited.md").read_text().endswith("mine\n")
+    assert all((cl4 / rel).is_symlink() for rel in ("CLAUDE.md", "commands/kept.md", "skills/beta")) and (ox4 / "kept.md").is_file()
     # Opt-in Claude Code (--claude): wires CLAUDE.md, commands/*.md, and per-skill links without touching existing-skill;
     # --uninstall removes only links into AGENTS_HOME (even without --claude) while preserving unmanaged skills & commands
     _, src_c, home_c, ah_c = new_case("claude-optin")
@@ -680,7 +705,7 @@ def test_harness_registry() -> None:
     user.write_text("{not json")
     assert "invalid JSON" in bs(src, home, ah, "--no-wiki", expect_ok=False) and "pending change" not in (ah / "AGENTS.md").read_text()
     assert "UPDATE: AGENTS.md" in bs(src, home, ah, "--no-wiki", "--no-harness") and "pending change" in (ah / "AGENTS.md").read_text()
-    ok("bootstrap harness registry: user-defined harness (instructions, prompts, skill links), null/opt-in/copy, safe failures, uninstall unwires only its own")
+    ok("bootstrap harness registry: user-defined harness (instructions, prompts, skill links), null/opt-in/copy, safe failures, uninstall and dropped files unwire only their own")
 
 
 def test_project_init() -> None:
