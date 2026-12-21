@@ -1,6 +1,6 @@
 # occams-agentic
 
-A lean, harness-agnostic framework for AI coding agents — universal instructions, media & knowledge skills, stdlib CLI tools, and a 3-layer Karpathy LLM wiki installed to `~/.agents/`.
+A lean, harness-agnostic framework for AI coding agents — universal instructions, reusable prompts, media & orchestration skills, stdlib CLI tools, and a 3-layer Karpathy LLM wiki installed to `~/.agents/`.
 
 ## Quickstart
 
@@ -16,21 +16,23 @@ cd occams-agentic
 
 Optional flags: `--force` (back up and overwrite conflicting harness files), `--no-wiki` (skip wiki template), `--no-harness` (skip harness wiring), `--claude` (opt-in `~/.claude/CLAUDE.md` symlink), `AGENTS_HOME=/custom/path`.
 
-Requires `python3 >= 3.9` (stdlib only). `ffmpeg` and a Whisper CLI or Python `faster-whisper` are optional and needed only for media skills.
+Requires `python3 >= 3.9` (stdlib only). `ffmpeg` and a Whisper backend (whisper.cpp, Python `faster-whisper`, or a `whisper` CLI) are optional and needed only for the media skills.
 
 ## What's Included
 
-11 managed files installed to `~/.agents/` plus an install-once `wiki-template/`:
+17 managed files installed to `~/.agents/` plus an install-once `wiki-template/`:
 
 - **`AGENTS.md`** — Global harness-agnostic instructions (explicit precedence, on-demand wiki reads, top-80-line `log.md` skim, `legacy-frozen` guard, adversarial review invariant, security/attribution floor).
 - **Conventions (2):** `principles.md` (7 behavioral principles) and `skill-authoring.md` (frontmatter, triggers, shadowing).
-- **Skills (3):** `audio-analysis` (local Whisper transcription), `video-analysis` (native-first + API/local keyframe fallbacks), `take-notes` (9-phase multi-genre audio/video → Clean Markdown or Obsidian notes pipeline).
-- **Scripts (5):**
+- **Prompts (4):** `notes`, `wiki`, `remember`, and `wiki-lint` — minimal `description:`-only slash-command prompts installed to `~/.agents/prompts/` and wired into OpenCode, Pi, and Octet.
+- **Skills (4):** each a self-contained directory (`SKILL.md` + bundled `scripts/`) — see [Standalone Media Skills](#standalone-media-skills).
+  - `audio-analysis` — local Whisper speech-to-text into SRT/VTT/TXT/JSON. Bundles `transcribe`.
+  - `video-analysis` — what a video shows: native reading, adaptive scene keyframes, bounded clips, or a multimodal API. Bundles `media.py`.
+  - `take-notes` — recording → Markdown or Obsidian notes in six gated steps (probe, transcript, scenes, outline, write, review). Bundles both tools.
+  - `t3-team` — multi-model, cross-family agent teams inside T3 Code with `frontier`/`budget`/`local`/`cross-family` rosters, worktree isolation, and non-author adversarial review.
+- **Scripts (2):** framework tools in `~/.agents/scripts/`.
   - `project-init.py` — Scaffolds root `AGENTS.md`, minimal `.agents/`, and global wiki entry (`--dry-run`, `--no-local`, protected-path & `legacy-frozen`/git-tracked guards).
   - `wiki-lint.py` — Validates wikilinks (raw-safe, ambiguous-link detection), orphans, frontmatter dates/`type:`/`related:`/`sources:`, root junk dirs, and git-HEAD staleness (`--wiki-dir`, `--json`).
-  - `transcribe` — Generic Whisper wrapper (`whisper-cli`/`whisper-cpp` → Python `faster_whisper` → `whisper-ctranslate2`/`whisper` → opt-in `WHISPER_NIX_FLAKE`) with auto-WAV conversion, `--denoise`, PCI-matched Vulkan ICD detection, and signal-safe temp cleanup.
-  - `analyze-video.py` — OpenRouter / OpenAI-compatible multimodal analyzer (`--compress`, 1080p JPEG `--keyframes` with timestamps, `--json`, keyless loopback support, HTTPS-only ambient cloud keys).
-  - `media-notes.py` — Unified `probe` (stream/duration/Obsidian vault/sample frames), 1-pass `scenes`, `fuse` (optional `--scenes`, SRT/VTT/JSON), and bounded `clips` CLI.
 - **`wiki-template/`** — Install-once 3-layer LLM wiki (`raw/` immutable → `wiki/` compiled → `AGENTS.md` schema). Preserved if `~/.agents/wiki/index.md` exists.
 
 ## Multi-Harness Integration
@@ -41,24 +43,40 @@ Requires `python3 >= 3.9` (stdlib only). `ffmpeg` and a Whisper CLI or Python `f
 |---------|--------|
 | **Antigravity & Gemini CLI** | Auto-symlinks `~/.gemini/GEMINI.md` → `~/.agents/AGENTS.md` when `~/.gemini/` exists |
 | **Codex** | Auto-symlinks `~/.codex/AGENTS.md` → `~/.agents/AGENTS.md` when `~/.codex/` exists; reads `~/.agents/skills/` natively |
-| **Pi** | Auto-symlinks `~/.pi/agent/AGENTS.md` → `~/.agents/AGENTS.md` when `~/.pi/agent/` exists; reads `~/.agents/skills/` natively |
-| **OpenCode v2 / `occams-code`** | Reads `~/.agents/AGENTS.md` via `instructions` in `opencode.jsonc`; scans `~/.agents/skills/` natively (no symlink needed) |
-| **Octet / `occams-octet`** | Auto-syncs `~/.octet/AGENTS.md` as an atomic regular-file copy (`O_NOFOLLOW`-safe, atomically replacing any accidental symlink) when `~/.octet/` exists; reads `~/.agents/skills/` natively |
+| **Pi** | Auto-symlinks `~/.pi/agent/AGENTS.md` → `~/.agents/AGENTS.md` and `~/.pi/agent/prompts/<name>.md` → `~/.agents/prompts/<name>.md` when `~/.pi/agent/` exists; reads `~/.agents/skills/` natively |
+| **OpenCode v2 / `occams-code`** | Reads `~/.agents/AGENTS.md` via `instructions` in `opencode.jsonc`; scans `~/.agents/skills/` natively; auto-symlinks `~/.config/opencode/commands/<name>.md` → `~/.agents/prompts/<name>.md` when `~/.config/opencode/` exists |
+| **Octet / `occams-octet`** | Auto-syncs `~/.octet/AGENTS.md` and `~/.octet/prompts/<name>.md` as atomic regular-file copies (`O_NOFOLLOW`-safe, atomically replacing any accidental symlink) when `~/.octet/` exists; reads `~/.agents/skills/` natively |
 | **T3 Code** | Loads global `AGENTS.md` and `~/.agents/skills/` across hosted providers natively |
-| **Claude Code (opt-in `--claude`)** | Never touched by default; pass `--claude` to symlink `~/.claude/CLAUDE.md` → `~/.agents/AGENTS.md` when `~/.claude/` exists |
+| **Claude Code (opt-in `--claude`)** | Never touched by default; pass `--claude` to symlink `~/.claude/CLAUDE.md` → `~/.agents/AGENTS.md` when `~/.claude/` exists (never writes prompts into `~/.claude/`) |
 
-## Optional Media Environment Variables
+## Standalone Media Skills
 
-No API keys are required by default — transcription, scene detection, clipping, and native harness video reading run locally:
+`audio-analysis`, `video-analysis`, and `take-notes` depend on nothing outside their own directory, so any of them can be copied alone into any harness or machine without installing occams-agentic:
+
+```bash
+cp -r skills/take-notes ~/.claude/skills/        # or .agents/skills/, another repo, another machine
+```
+
+| Tool | Bundled in | Does |
+|------|------------|------|
+| `scripts/transcribe` | `audio-analysis`, `take-notes` | Whisper wrapper (`whisper-cli`/`whisper-cpp` → Python `faster_whisper` → `whisper-ctranslate2`/`whisper` → opt-in `WHISPER_NIX_FLAKE`): auto-WAV conversion, `--denoise`, vocabulary `--prompt`, signal-safe temp cleanup; stdout lists only the files written |
+| `scripts/media.py` | `video-analysis`, `take-notes` | Stdlib + ffmpeg toolkit: `probe` (streams, subtitles, Obsidian vault, sample frames), `scenes` (noise-adaptive scene keyframes taken just before each change), `clip` (size-bounded excerpt), `fuse` (outline + transcript + scenes → verified per-section bundles), `analyze` (OpenAI-compatible multimodal API, keyless loopback) |
+
+Each tool is one file vendored byte-identically into the skills that use it; `tests/test-all.sh` fails if the copies drift and proves every skill works from a bare copy of its directory.
+
+Upgrading from v2.1: the media tools used to live in `~/.agents/scripts/`; `--update` prunes those copies and installs the bundled ones. Harness prompt files you already had are left alone unless they match the new ones — pass `--force` to back them up and replace them.
+
+No API keys are required by default — transcription, scene detection, clipping, and native frame or video reading run locally:
 
 | Variable | Used By | Purpose |
 |----------|---------|---------|
 | `WHISPER_MODEL` | `transcribe` | Default Whisper model (default: `large-v3-turbo`) |
+| `WHISPER_MODEL_DIR` | `transcribe` | Directory holding whisper.cpp `ggml-*.bin` models |
 | `WHISPER_NIX_FLAKE` | `transcribe` | Opt-in Nix flake fallback when no local Whisper backend is available |
-| `OPENROUTER_API_KEY` | `analyze-video.py` | Ambient key for `https://openrouter.ai/api/v1` (`https://` only) |
-| `OPENAI_API_KEY` | `analyze-video.py` | Ambient key for `https://api.openai.com` (`https://` only) |
-| `VIDEO_API_BASE`, `VIDEO_API_KEY` | `analyze-video.py` | Custom OpenAI-compatible multimodal endpoint (`127.0.0.1`/`localhost`/`::1` keyless) and explicit key |
-| `VIDEO_MODEL` | `analyze-video.py` | Model override (default: `~google/gemini-flash-latest`) |
+| `OPENROUTER_API_KEY` | `media.py analyze` | Ambient key for `https://openrouter.ai/api/v1` (`https://` only) |
+| `OPENAI_API_KEY` | `media.py analyze` | Ambient key for `https://api.openai.com` (`https://` only) |
+| `VIDEO_API_BASE`, `VIDEO_API_KEY` | `media.py analyze` | Custom OpenAI-compatible multimodal endpoint (`127.0.0.1`/`localhost`/`::1` keyless) and explicit key |
+| `VIDEO_MODEL` | `media.py analyze` | Model override (default: `~google/gemini-flash-latest`) |
 
 ## Ownership, Safety & Uninstall
 
@@ -72,6 +90,8 @@ No API keys are required by default — transcription, scene detection, clipping
 ```bash
 bash tests/test-all.sh
 ```
+
+Hermetic (sandboxed `HOME`, mock backends, loopback-only HTTP): the bootstrap lifecycle and harness wiring, both media tools, vendored-copy parity, and every command the media skills document — executed from a bare copy of each skill.
 
 ## License
 

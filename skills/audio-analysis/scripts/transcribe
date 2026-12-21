@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
-# transcribe — harness-agnostic local speech-to-text CLI
-# Backends: whisper-cli/whisper-cpp -> python faster_whisper -> whisper-ctranslate2/whisper -> optional WHISPER_NIX_FLAKE
+# transcribe - local speech-to-text for any ffmpeg-readable audio or video file.
+# Backend, first available: whisper-cli/whisper-cpp > python faster_whisper > whisper-ctranslate2/faster-whisper/whisper > $WHISPER_NIX_FLAKE
+# stdout carries only the paths written (one per line); progress and errors go to stderr.
 set -euo pipefail
 
 MODEL="${WHISPER_MODEL:-large-v3-turbo}"
+MODEL_DIR="${WHISPER_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/occams-agentic/models/whisper}"
 LANGUAGE="auto" FORMAT="srt" OUTPUT_DIR="." THREADS="" PROMPT=""
 DOWNLOAD_MODEL=false DENOISE=false INPUT="" TMP_DIR="" TMP_MODEL="" MODEL_PATH="" CHILD_PID=""
 EXTRA_ARGS=()
-MODEL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/occams-agentic/models/whisper"
+
+# A backend's own stdout (it echoes the transcript) reaches a human terminal only, never a pipe or an agent.
+if [[ -t 2 ]]; then exec 3>&2; else exec 3>/dev/null; fi
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 need_val() { [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a value"; }
-run_fg() { local rc=0; "$@" & CHILD_PID=$!; wait "$CHILD_PID" || rc=$?; CHILD_PID=""; return "$rc"; }
+run_fg() { local rc=0; "$@" >&3 & CHILD_PID=$!; wait "$CHILD_PID" || rc=$?; CHILD_PID=""; return "$rc"; }
 
 usage() {
   cat <<'EOF'
 Usage: transcribe [options] <audio-or-video-file> [-- extra-backend-args...]
 Options:
   -m, --model <name|path>   Model name or ggml .bin path (default: large-v3-turbo)
-  -l, --language <code>     Language code or 'auto' (default: auto)
-  -f, --format <fmt>        Output format: txt|srt|vtt|json|all (default: srt)
-  -o, --output-dir <dir>    Output directory (default: .)
+  -l, --language <code>     Spoken language code, or 'auto' to detect (default: auto)
+  -f, --format <fmt>        Output format: srt|vtt|txt|json|all (default: srt)
+  -o, --output-dir <dir>    Output directory (default: .); files are named after the input
   -t, --threads <n>         CPU thread count
-      --prompt <text>       Initial vocabulary/context priming prompt
-      --denoise             Apply voice-band highpass/lowpass + afftdn pre-filter
-      --download-model      Download missing ggml model for whisper.cpp backends
+      --prompt <text>       Vocabulary/context that primes spelling of names and terms
+      --denoise             Voice-band filter for noisy recordings (highpass/lowpass + afftdn)
+      --download-model      Download a missing ggml model for the whisper.cpp backends
   -h, --help                Show this help and exit
-Environment: WHISPER_MODEL, WHISPER_NIX_FLAKE (optional Nix flake fallback)
+Prints each written file path on stdout.
+Environment: WHISPER_MODEL, WHISPER_MODEL_DIR (ggml models), WHISPER_NIX_FLAKE (opt-in Nix fallback)
 EOF
 }
 
@@ -64,7 +69,11 @@ done
 
 [[ -n "$INPUT" ]] || { usage >&2; exit 1; }
 [[ -f "$INPUT" ]] || die "File not found: $INPUT"
-case "$FORMAT" in txt|srt|vtt|json|all) ;; *) die "Invalid --format '$FORMAT' (expected: txt|srt|vtt|json|all)" ;; esac
+case "$FORMAT" in
+  all) FORMATS=(txt srt vtt json) ;;
+  txt|srt|vtt|json) FORMATS=("$FORMAT") ;;
+  *) die "Invalid --format '$FORMAT' (expected: srt|vtt|txt|json|all)" ;;
+esac
 [[ -z "$THREADS" || "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "Invalid --threads '$THREADS' (expected positive integer)"
 
 BACKEND_KIND="" BACKEND_BIN=""
@@ -96,7 +105,7 @@ resolve_ggml_model() {
     printf 'Downloading %s -> %s...\n' "$url" "$path" >&2
     if command -v curl >/dev/null 2>&1; then run_fg curl -fL --progress-bar "$url" -o "$TMP_MODEL"
     elif command -v wget >/dev/null 2>&1; then run_fg wget -q --show-progress "$url" -O "$TMP_MODEL"
-    else die "Neither curl nor wget found — cannot download model"; fi
+    else die "Neither curl nor wget found - cannot download model"; fi
     mv -f "$TMP_MODEL" "$path"; TMP_MODEL=""
   fi
   MODEL_PATH="$path"
@@ -108,9 +117,9 @@ detect_vulkan_icd() {
     [[ -r "$d/vendor" ]] || continue
     if [[ "$d" == /sys/bus/pci/* ]]; then
       read -r cls < "$d/class" 2>/dev/null || continue
-      [[ "${cls,,}" == 0x03* ]] || continue
+      [[ "$cls" == 0x03* ]] || continue
     fi
-    read -r v < "$d/vendor" 2>/dev/null && vendors+=" ${v,,}"
+    read -r v < "$d/vendor" 2>/dev/null && vendors+=" $v"
   done
   for pair in "0x10de:nvidia" "0x1002:radeon" "0x8086:intel"; do
     [[ "$vendors" == *" ${pair%%:*}"* ]] || continue
@@ -128,22 +137,23 @@ if [[ "$BACKEND_KIND" == "py-faster-whisper" ]]; then
 fi
 
 is_16k_mono_wav() {
-  [[ "${1,,}" == *.wav ]] && command -v ffprobe >/dev/null 2>&1 || return 1
+  case "$1" in *.[wW][aA][vV]) ;; *) return 1 ;; esac
+  command -v ffprobe >/dev/null 2>&1 || return 1
   [[ "$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 "$1" 2>/dev/null || true)" == "pcm_s16le,16000,1" ]]
 }
 
 BASENAME="$(basename "$INPUT")"; BASENAME="${BASENAME%.*}"
 [[ -n "$BASENAME" ]] || BASENAME="$(basename "$INPUT")"
 mkdir -p "$OUTPUT_DIR"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/transcribe.XXXXXX")"
 
 AUDIO_IN="$INPUT"
 if [[ "$DENOISE" == "true" ]] || ! is_16k_mono_wav "$INPUT"; then
-  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found — required to convert media to 16kHz mono WAV"
-  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/occams-transcribe.XXXXXX")"
+  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found - required to convert media to 16 kHz mono WAV"
   AUDIO_IN="$TMP_DIR/${BASENAME}.wav"
   FF_AF=(); [[ "$DENOISE" == "true" ]] && FF_AF=(-af "highpass=f=200,lowpass=f=3000,afftdn")
-  printf 'Converting %s -> 16kHz mono WAV...\n' "$INPUT" >&2
-  run_fg ffmpeg -y -v error -i "$INPUT" -vn "${FF_AF[@]}" -acodec pcm_s16le -ar 16000 -ac 1 "$AUDIO_IN"
+  printf 'Converting %s -> 16 kHz mono WAV...\n' "$INPUT" >&2
+  run_fg ffmpeg -y -v error -i "$INPUT" -vn ${FF_AF[@]+"${FF_AF[@]}"} -acodec pcm_s16le -ar 16000 -ac 1 "$AUDIO_IN"
 fi
 
 if [[ "$BACKEND_KIND" == *whispercpp ]]; then
@@ -196,3 +206,15 @@ else
   [[ -n "$PROMPT" ]] && ARGS+=(--initial_prompt "$PROMPT")
   run_fg "$BACKEND_BIN" "${ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi
+
+OUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
+for ext in "${FORMATS[@]}"; do
+  out="$OUT_ABS/$BASENAME.$ext"
+  [[ -f "$out" ]] || die "$BACKEND_BIN wrote no $ext output (expected $out)"
+  if [[ "$BACKEND_KIND" == *whispercpp && "$ext" != "json" ]]; then  # whisper.cpp indents every text line by one space
+    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "${line# }"; done < "$out" > "$TMP_DIR/trimmed"
+    cat "$TMP_DIR/trimmed" > "$out"
+  fi
+  [[ -s "$out" ]] || printf 'WARNING: %s is empty - no speech detected?\n' "$out" >&2
+  printf '%s\n' "$out"
+done

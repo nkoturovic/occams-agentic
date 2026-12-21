@@ -1,54 +1,58 @@
 ---
 name: audio-analysis
 description: >
-  Transcribe speech to text from audio or video files — generate subtitles (SRT/VTT),
-  lecture transcripts, verbatim transcripts, or spoken audio text. Use when the user
-  has an audio or video file and wants spoken content converted to text or subtitles,
-  even if they do not say "transcribe." Do not use for visual video analysis (use
-  video-analysis) or structured study/meeting/podcast notes (use take-notes).
+  Transcribe speech from audio or video files into text or subtitles (SRT, VTT, TXT, JSON)
+  locally with Whisper. Use when the user wants a transcript, subtitles or captions, or a
+  quick answer about what was said in a recording, even if they do not say "transcribe."
+  Do not use for what is visible on screen (use video-analysis) or for a structured notes
+  document or write-up of a recording (use take-notes).
 compatibility: >
-  Requires ffmpeg and either a Whisper CLI (whisper-cli, whisper-cpp, whisper-ctranslate2,
-  whisper), Python faster_whisper module, or optional WHISPER_NIX_FLAKE with nix.
+  Requires bash, ffmpeg, and one Whisper backend: whisper.cpp (whisper-cli), the Python
+  faster-whisper module, a whisper or whisper-ctranslate2 CLI, or nix with WHISPER_NIX_FLAKE.
 ---
 
 # Audio Analysis
 
-Local speech-to-text transcription via `~/.agents/scripts/transcribe`.
+Local speech-to-text: the audio never leaves the machine. `$SKILL` is this skill's directory (the folder holding this file); the bundled `scripts/transcribe` is all it needs. To answer a question about what was said, transcribe first, then answer from the transcript and cite its timestamps.
 
-## Usage
+## Transcribe
 
 ```bash
-# Default: auto language, SRT output in current directory
-~/.agents/scripts/transcribe /path/to/recording.mp3
-
-# Video input (auto-converted to 16kHz mono WAV), explicit language & output dir
-~/.agents/scripts/transcribe /path/to/lecture.mp4 --language en --output-dir ./out
-
-# Plain text, WebVTT, JSON, or all formats
-~/.agents/scripts/transcribe /path/to/meeting.m4a --format txt
-~/.agents/scripts/transcribe /path/to/talk.mp4 --format all --output-dir ./transcripts
-
-# Custom model, threads, vocabulary priming prompt, denoising, or opt-in ggml download
-~/.agents/scripts/transcribe /path/to/lecture.mp4 \
-  --model large-v3-turbo --language de --threads 8 --denoise \
-  --prompt "Vorlesung über Analysis. Ableitung, Integral, Grenzwert"
-~/.agents/scripts/transcribe /path/to/audio.wav --download-model
+"$SKILL/scripts/transcribe" talk.mp4                                 # -> ./talk.srt, language auto-detected
+"$SKILL/scripts/transcribe" meeting.m4a --language de --format txt --output-dir out/
+"$SKILL/scripts/transcribe" lecture.mkv --format all --denoise \
+  --prompt "Fourier series, Gibbs phenomenon, Dirichlet kernel"
 ```
 
-Forward backend-specific flags after `--` (CLI backends only, e.g. `transcribe audio.wav -- --no-timestamps`).
+Any ffmpeg-readable audio or video works. stdout lists only the files written (named after the input); progress and errors go to stderr. Long recordings take minutes: allow a generous timeout or run in the background.
 
-## Backends, Formats & Cache
+| Option | Use |
+|---|---|
+| `--language <code>` | Set it when known: `auto` judges from the first 30 seconds |
+| `--format srt\|vtt\|txt\|json\|all` | `srt`/`vtt` are timed subtitles, `txt` is plain text, `json` is timed segments |
+| `--prompt "<terms>"` | Names, jargon, and acronyms to spell correctly (≤ 30 words, in the spoken language) |
+| `--denoise` | Noisy, distant, or echoing recordings |
+| `--model <name\|path>` | Default `large-v3-turbo` (or `WHISPER_MODEL`); smaller models are faster and less accurate |
+| `--download-model` | Fetch a missing whisper.cpp model (`large-v3-turbo` ≈ 1.6 GB) — tell the user first |
+| `-- <args>` | Pass remaining flags straight to a CLI backend |
 
-| Order | Backend | Notes |
-|------:|---------|-------|
-| 1 | `whisper-cli` / `whisper-cpp` | C++ whisper.cpp (fastest, GPU-capable); models in `${XDG_DATA_HOME:-$HOME/.local/share}/occams-agentic/models/whisper/` |
-| 2 | Python `faster_whisper` | Inline `python3` module backend (`int8` CPU / `float16` CUDA, automatic VAD when `onnxruntime` is installed) |
-| 3 | `whisper-ctranslate2` / `faster-whisper` / `whisper` | Python Whisper CLIs on `PATH` |
-| 4 | `WHISPER_NIX_FLAKE` + `nix` | Opt-in fallback only when `WHISPER_NIX_FLAKE` is set |
+## Backends
 
-- **Inputs:** Any `ffmpeg`-readable audio/video container; non-16kHz-mono WAV inputs (or `--denoise`) auto-convert to a temp WAV cleaned up on exit/signal.
-- **Outputs:** `srt` (default), `txt`, `vtt`, `json`, or `all`. Default model: `WHISPER_MODEL` or `large-v3-turbo`.
+The first one available runs:
 
-## Quality Check
+1. `whisper-cli` / `whisper-cpp` — whisper.cpp; fastest, GPU-capable; models live in `WHISPER_MODEL_DIR`.
+2. Python `faster_whisper` module — CPU `int8` or CUDA `float16`, with voice-activity filtering when `onnxruntime` is installed.
+3. `whisper-ctranslate2`, `faster-whisper`, or `whisper` on `PATH`.
+4. `nix run "$WHISPER_NIX_FLAKE"` — only when that variable is set.
 
-Inspect the first and last ~30 lines of output to verify language, timestamps, and completeness. For noisy audio, pass `--denoise` to apply voice-band filtering (`highpass=f=200,lowpass=f=3000,afftdn`) without breaking the output filename.
+If none exists, say so and offer an install (a `whisper-cpp` package, or `pip install faster-whisper`) rather than guessing.
+
+## Verify before handing over
+
+Read the first and last ~30 lines of the output:
+
+- **Right language, coherent text.** Garbage or the wrong language: re-run with an explicit `--language`.
+- **Full length.** The last timestamp should sit near the duration (`ffprobe -v error -show_entries format=duration -of csv=p=0 FILE`); an early stop means truncated or silent audio.
+- **No hallucinations.** Looping lines or stock phrases ("Thanks for watching") over music or silence are Whisper artifacts: delete them or re-run with `--denoise`.
+
+Whisper does not identify speakers: label them only from what is said, never by guessing.

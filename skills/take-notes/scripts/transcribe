@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# transcribe - local speech-to-text for any ffmpeg-readable audio or video file.
+# Backend, first available: whisper-cli/whisper-cpp > python faster_whisper > whisper-ctranslate2/faster-whisper/whisper > $WHISPER_NIX_FLAKE
+# stdout carries only the paths written (one per line); progress and errors go to stderr.
+set -euo pipefail
+
+MODEL="${WHISPER_MODEL:-large-v3-turbo}"
+MODEL_DIR="${WHISPER_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/occams-agentic/models/whisper}"
+LANGUAGE="auto" FORMAT="srt" OUTPUT_DIR="." THREADS="" PROMPT=""
+DOWNLOAD_MODEL=false DENOISE=false INPUT="" TMP_DIR="" TMP_MODEL="" MODEL_PATH="" CHILD_PID=""
+EXTRA_ARGS=()
+
+# A backend's own stdout (it echoes the transcript) reaches a human terminal only, never a pipe or an agent.
+if [[ -t 2 ]]; then exec 3>&2; else exec 3>/dev/null; fi
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+need_val() { [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a value"; }
+run_fg() { local rc=0; "$@" >&3 & CHILD_PID=$!; wait "$CHILD_PID" || rc=$?; CHILD_PID=""; return "$rc"; }
+
+usage() {
+  cat <<'EOF'
+Usage: transcribe [options] <audio-or-video-file> [-- extra-backend-args...]
+Options:
+  -m, --model <name|path>   Model name or ggml .bin path (default: large-v3-turbo)
+  -l, --language <code>     Spoken language code, or 'auto' to detect (default: auto)
+  -f, --format <fmt>        Output format: srt|vtt|txt|json|all (default: srt)
+  -o, --output-dir <dir>    Output directory (default: .); files are named after the input
+  -t, --threads <n>         CPU thread count
+      --prompt <text>       Vocabulary/context that primes spelling of names and terms
+      --denoise             Voice-band filter for noisy recordings (highpass/lowpass + afftdn)
+      --download-model      Download a missing ggml model for the whisper.cpp backends
+  -h, --help                Show this help and exit
+Prints each written file path on stdout.
+Environment: WHISPER_MODEL, WHISPER_MODEL_DIR (ggml models), WHISPER_NIX_FLAKE (opt-in Nix fallback)
+EOF
+}
+
+cleanup() {
+  [[ -n "${TMP_DIR:-}" ]] && rm -rf -- "$TMP_DIR" 2>/dev/null || true
+  [[ -n "${TMP_MODEL:-}" ]] && rm -f -- "$TMP_MODEL" 2>/dev/null || true
+  TMP_DIR="" TMP_MODEL=""; return 0
+}
+on_signal() {
+  if [[ -n "${CHILD_PID:-}" ]]; then
+    kill -s TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=""
+  fi
+  cleanup; trap - "$1" EXIT; kill -s "$1" "$$"
+}
+trap cleanup EXIT; trap 'on_signal INT' INT; trap 'on_signal TERM' TERM
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -m|--model) need_val "$@"; MODEL="$2"; shift 2 ;;
+    -l|--language) need_val "$@"; LANGUAGE="$2"; shift 2 ;;
+    -f|--format) need_val "$@"; FORMAT="$2"; shift 2 ;;
+    -o|--output-dir) need_val "$@"; OUTPUT_DIR="$2"; shift 2 ;;
+    -t|--threads) need_val "$@"; THREADS="$2"; shift 2 ;;
+    --prompt) need_val "$@"; PROMPT="$2"; shift 2 ;;
+    --denoise) DENOISE=true; shift ;;
+    --download-model) DOWNLOAD_MODEL=true; shift ;;
+    --) shift; EXTRA_ARGS+=("$@"); break ;;
+    -*) die "Unknown option: $1 (use --help for usage)" ;;
+    *) [[ -z "$INPUT" ]] || die "Multiple input files given: '$INPUT' and '$1'"; INPUT="$1"; shift ;;
+  esac
+done
+
+[[ -n "$INPUT" ]] || { usage >&2; exit 1; }
+[[ -f "$INPUT" ]] || die "File not found: $INPUT"
+case "$FORMAT" in
+  all) FORMATS=(txt srt vtt json) ;;
+  txt|srt|vtt|json) FORMATS=("$FORMAT") ;;
+  *) die "Invalid --format '$FORMAT' (expected: srt|vtt|txt|json|all)" ;;
+esac
+[[ -z "$THREADS" || "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "Invalid --threads '$THREADS' (expected positive integer)"
+
+BACKEND_KIND="" BACKEND_BIN=""
+for b in whisper-cli whisper-cpp; do
+  command -v "$b" >/dev/null 2>&1 && { BACKEND_KIND="whispercpp"; BACKEND_BIN="$b"; break; }
+done
+if [[ -z "$BACKEND_KIND" ]] && command -v python3 >/dev/null 2>&1 && python3 -B -c 'import faster_whisper' >/dev/null 2>&1; then
+  BACKEND_KIND="py-faster-whisper" BACKEND_BIN="python3"
+fi
+if [[ -z "$BACKEND_KIND" ]]; then
+  for b in whisper-ctranslate2 faster-whisper whisper; do
+    command -v "$b" >/dev/null 2>&1 && { BACKEND_KIND="pywhisper"; BACKEND_BIN="$b"; break; }
+  done
+fi
+if [[ -z "$BACKEND_KIND" && -n "${WHISPER_NIX_FLAKE:-}" ]] && command -v nix >/dev/null 2>&1; then
+  BACKEND_KIND="nix-whispercpp" BACKEND_BIN="$WHISPER_NIX_FLAKE"
+fi
+[[ -n "$BACKEND_KIND" ]] || die "No Whisper backend found. Install whisper-cli/whisper-cpp, Python faster-whisper, whisper-ctranslate2/whisper on PATH, or set WHISPER_NIX_FLAKE with nix."
+
+resolve_ggml_model() {
+  [[ -f "$MODEL" ]] && { MODEL_PATH="$MODEL"; return 0; }
+  [[ "$MODEL" == */* ]] && die "Whisper model file not found: $MODEL"
+  local name="${MODEL#ggml-}" path=""
+  path="${MODEL_DIR}/ggml-${name%.bin}.bin"
+  if [[ ! -f "$path" ]]; then
+    [[ "$DOWNLOAD_MODEL" == "true" ]] || die "Whisper model not found at $path. Re-run with --download-model or pass --model /path/to/model.bin"
+    local url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${name%.bin}.bin"
+    mkdir -p "$MODEL_DIR"; TMP_MODEL="$(mktemp "${path}.tmp.XXXXXX")"
+    printf 'Downloading %s -> %s...\n' "$url" "$path" >&2
+    if command -v curl >/dev/null 2>&1; then run_fg curl -fL --progress-bar "$url" -o "$TMP_MODEL"
+    elif command -v wget >/dev/null 2>&1; then run_fg wget -q --show-progress "$url" -O "$TMP_MODEL"
+    else die "Neither curl nor wget found - cannot download model"; fi
+    mv -f "$TMP_MODEL" "$path"; TMP_MODEL=""
+  fi
+  MODEL_PATH="$path"
+}
+
+detect_vulkan_icd() {
+  local v="" vendors="" d cls arch pair icd; arch="$(uname -m)"
+  for d in /sys/class/drm/card*/device /sys/bus/pci/devices/*; do
+    [[ -r "$d/vendor" ]] || continue
+    if [[ "$d" == /sys/bus/pci/* ]]; then
+      read -r cls < "$d/class" 2>/dev/null || continue
+      [[ "$cls" == 0x03* ]] || continue
+    fi
+    read -r v < "$d/vendor" 2>/dev/null && vendors+=" $v"
+  done
+  for pair in "0x10de:nvidia" "0x1002:radeon" "0x8086:intel"; do
+    [[ "$vendors" == *" ${pair%%:*}"* ]] || continue
+    for icd in "/usr/share/vulkan/icd.d/${pair#*:}_icd.${arch}.json" "/usr/share/vulkan/icd.d/${pair#*:}_icd.json"; do
+      [[ -f "$icd" ]] && { export VK_ICD_FILENAMES="$icd"; return 0; }
+    done
+  done
+  return 0
+}
+
+[[ "$BACKEND_KIND" == *whispercpp ]] && resolve_ggml_model
+if [[ "$BACKEND_KIND" == "py-faster-whisper" ]]; then
+  [[ ${#EXTRA_ARGS[@]} -eq 0 ]] || die "Extra backend args (-- ...) are not supported by the inline Python faster_whisper backend"
+  [[ "$MODEL" != *.bin ]] || die "faster-whisper uses HuggingFace/CTranslate2 model names (e.g. large-v3-turbo), not whisper.cpp .bin files: $MODEL"
+fi
+
+is_16k_mono_wav() {
+  case "$1" in *.[wW][aA][vV]) ;; *) return 1 ;; esac
+  command -v ffprobe >/dev/null 2>&1 || return 1
+  [[ "$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 "$1" 2>/dev/null || true)" == "pcm_s16le,16000,1" ]]
+}
+
+BASENAME="$(basename "$INPUT")"; BASENAME="${BASENAME%.*}"
+[[ -n "$BASENAME" ]] || BASENAME="$(basename "$INPUT")"
+mkdir -p "$OUTPUT_DIR"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/transcribe.XXXXXX")"
+
+AUDIO_IN="$INPUT"
+if [[ "$DENOISE" == "true" ]] || ! is_16k_mono_wav "$INPUT"; then
+  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found - required to convert media to 16 kHz mono WAV"
+  AUDIO_IN="$TMP_DIR/${BASENAME}.wav"
+  FF_AF=(); [[ "$DENOISE" == "true" ]] && FF_AF=(-af "highpass=f=200,lowpass=f=3000,afftdn")
+  printf 'Converting %s -> 16 kHz mono WAV...\n' "$INPUT" >&2
+  run_fg ffmpeg -y -v error -i "$INPUT" -vn ${FF_AF[@]+"${FF_AF[@]}"} -acodec pcm_s16le -ar 16000 -ac 1 "$AUDIO_IN"
+fi
+
+if [[ "$BACKEND_KIND" == *whispercpp ]]; then
+  [[ "$(uname -s)" == "Linux" && -z "${VK_ICD_FILENAMES:-}" ]] && detect_vulkan_icd
+  ARGS=(-m "$MODEL_PATH" -f "$AUDIO_IN" -l "$LANGUAGE" -of "$OUTPUT_DIR/$BASENAME" --print-progress)
+  case "$FORMAT" in txt) ARGS+=(-otxt) ;; srt) ARGS+=(-osrt) ;; vtt) ARGS+=(-ovtt) ;; json) ARGS+=(-oj) ;; all) ARGS+=(-otxt -osrt -ovtt -oj) ;; esac
+  [[ -n "$THREADS" ]] && ARGS+=(-t "$THREADS")
+  [[ -n "$PROMPT" ]] && ARGS+=(--prompt "$PROMPT")
+  if [[ "$BACKEND_KIND" == "nix-whispercpp" ]]; then run_fg nix run "$BACKEND_BIN" -- "${ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  else run_fg "$BACKEND_BIN" "${ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; fi
+elif [[ "$BACKEND_KIND" == "py-faster-whisper" ]]; then
+  read -r -d '' FW_PY <<'PY' || true
+import json, os, sys
+from pathlib import Path
+import faster_whisper
+
+audio, model_name, lang, fmt, out_dir, base, threads, prompt = sys.argv[1:9]
+device, compute = "cpu", "int8"
+try:
+    import ctranslate2
+    if ctranslate2.get_cuda_device_count() > 0: device, compute = "cuda", "float16"
+except Exception: pass
+cpu_threads = int(threads) if threads else min(8, os.cpu_count() or 4)
+try:
+    import onnxruntime  # noqa: F401
+    vad = True
+except Exception: vad = False
+model = faster_whisper.WhisperModel(model_name, device=device, compute_type=compute, cpu_threads=cpu_threads)
+kw = {"language": None if lang == "auto" else lang, "initial_prompt": prompt or None}
+if vad: kw["vad_filter"] = True
+seg_iter, info = model.transcribe(audio, **kw)
+segs = [{"id": i, "start": round(float(s.start), 3), "end": round(float(s.end), 3), "text": s.text.strip()}
+        for i, s in enumerate((x for x in seg_iter if (x.text or "").strip()), 1)]
+def ts(sec, sep):
+    ms = max(0, int(round(sec * 1000))); h, r = divmod(ms, 3600000); m, r = divmod(r, 60000); s, ms = divmod(r, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
+out, fmts = Path(out_dir), (("txt", "srt", "vtt", "json") if fmt == "all" else (fmt,))
+if "txt" in fmts: (out / f"{base}.txt").write_text("\n".join(s["text"] for s in segs) + ("\n" if segs else ""), encoding="utf-8")
+if "srt" in fmts: (out / f"{base}.srt").write_text("\n".join(f"{s['id']}\n{ts(s['start'], ',')} --> {ts(s['end'], ',')}\n{s['text']}\n" for s in segs), encoding="utf-8")
+if "vtt" in fmts:
+    body = "\n".join(f"{ts(s['start'], '.')} --> {ts(s['end'], '.')}\n{s['text']}\n" for s in segs)
+    (out / f"{base}.vtt").write_text("WEBVTT\n\n" + body if body else "WEBVTT\n", encoding="utf-8")
+if "json" in fmts: (out / f"{base}.json").write_text(json.dumps({"language": getattr(info, "language", lang), "segments": segs}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
+  run_fg python3 -B -c "$FW_PY" "$AUDIO_IN" "$MODEL" "$LANGUAGE" "$FORMAT" "$OUTPUT_DIR" "$BASENAME" "$THREADS" "$PROMPT"
+else
+  ARGS=("$AUDIO_IN" --model "$MODEL" --output_dir "$OUTPUT_DIR" --output_format "$FORMAT")
+  [[ "$LANGUAGE" != "auto" ]] && ARGS+=(--language "$LANGUAGE")
+  [[ -n "$THREADS" ]] && ARGS+=(--threads "$THREADS")
+  [[ -n "$PROMPT" ]] && ARGS+=(--initial_prompt "$PROMPT")
+  run_fg "$BACKEND_BIN" "${ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+fi
+
+OUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
+for ext in "${FORMATS[@]}"; do
+  out="$OUT_ABS/$BASENAME.$ext"
+  [[ -f "$out" ]] || die "$BACKEND_BIN wrote no $ext output (expected $out)"
+  if [[ "$BACKEND_KIND" == *whispercpp && "$ext" != "json" ]]; then  # whisper.cpp indents every text line by one space
+    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "${line# }"; done < "$out" > "$TMP_DIR/trimmed"
+    cat "$TMP_DIR/trimmed" > "$out"
+  fi
+  [[ -s "$out" ]] || printf 'WARNING: %s is empty - no speech detected?\n' "$out" >&2
+  printf '%s\n' "$out"
+done

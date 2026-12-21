@@ -28,6 +28,6 @@ __pycache__/
 # Node & temporary media outputs
 node_modules/
 *.tmp
+.work/
 clips/
 keyframes/
-ocr_results/

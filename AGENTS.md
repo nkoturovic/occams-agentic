@@ -15,8 +15,9 @@ More specific scope ALWAYS wins:
 ~/.agents/
 ├── AGENTS.md       # Global harness-agnostic instructions (this file)
 ├── conventions/    # principles.md, skill-authoring.md
-├── skills/         # Universal on-demand skills (SKILL.md)
-├── scripts/        # Universal CLI tools
+├── prompts/        # Reusable slash-command prompts (notes, wiki, remember, wiki-lint)
+├── skills/         # Universal on-demand skills (self-contained: SKILL.md + bundled scripts/)
+├── scripts/        # Framework CLI tools (project-init.py, wiki-lint.py)
 ├── wiki/           # Persistent 3-layer LLM wiki (raw/ is read-only)
 ├── repos/          # Cloned reference repos (linked at wiki/raw/repos)
 └── scratch/        # Ephemeral workspace (no persistence guarantees)

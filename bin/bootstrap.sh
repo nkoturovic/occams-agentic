@@ -13,7 +13,7 @@ from pathlib import Path
 BACKUP_KEEP, TMP_PREFIX = 5, ".occams-bootstrap-tmp"
 GEN_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?$")
 HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-SECTION_ROOTS = ("skills", "scripts", "conventions", ".occams-agentic", ".occams-agentic/backups")
+SECTION_ROOTS = ("skills", "scripts", "conventions", "prompts", ".occams-agentic", ".occams-agentic/backups")
 
 
 def die(msg: str) -> None:
@@ -51,7 +51,7 @@ def valid_key(k: str) -> bool:
     parts = k.split("/")
     if not k or any(ord(c) < 0x20 or ord(c) > 0x7E for c in k) or any(p in ("", ".", "..") for p in parts):
         return False
-    return k == "AGENTS.md" or (parts[0] in ("scripts", "conventions") and len(parts) == 2) or (parts[0] == "skills" and len(parts) >= 3)
+    return k == "AGENTS.md" or (parts[0] in ("scripts", "conventions", "prompts") and len(parts) == 2) or (parts[0] == "skills" and len(parts) >= 3)
 
 
 def symlink_ancestor(root: Path, rel: str) -> str | None:
@@ -96,7 +96,7 @@ def resolve_home(repo_root: str) -> tuple[Path, Path, Path, Path]:
     if ah_s == os.sep: die("AGENTS_HOME must not be /")
     if home and ah_s == os.path.realpath(home): die("AGENTS_HOME must not be your home directory")
     if ah_s == repo_root: die(f"AGENTS_HOME must not equal the source repo ({repo_root})")
-    for sec in ("skills", "scripts", "conventions"):
+    for sec in ("skills", "scripts", "conventions", "prompts"):
         ms, ss = os.path.join(ah_s, sec), os.path.join(repo_root, sec)
         if is_within(ss, ms) or is_within(ms, ss): die(f"managed {sec}/ overlaps source {sec}/ — refusing to run")
     md_s = os.path.join(ah_s, ".occams-agentic")
@@ -206,7 +206,7 @@ class Bootstrap:
             if p.name.startswith(TMP_PREFIX + ".") and lstat_mode(p)[0] in ("reg", "link"):
                 p.unlink(missing_ok=True)
         for p in self.ah.iterdir(): rm_tmp(p)
-        for rname in ("skills", "scripts", "conventions", ".occams-agentic"):
+        for rname in ("skills", "scripts", "conventions", "prompts", ".occams-agentic"):
             root = self.ah / rname
             if lstat_mode(root)[0] != "dir": continue
             for dp_s, dnames, fnames in os.walk(root, followlinks=False):
@@ -284,7 +284,7 @@ class Bootstrap:
             self.c["prunes"] += 1
             if not self.args.dry_run:
                 cur = str(Path(rel).parent)
-                while cur not in (".", "", "skills", "scripts", "conventions"):
+                while cur not in (".", "", "skills", "scripts", "conventions", "prompts"):
                     abs_d = self.ah / cur
                     if lstat_mode(abs_d)[0] != "dir": break
                     try:
@@ -297,75 +297,119 @@ class Bootstrap:
 
     def wire_harnesses(self) -> None:
         home_s = os.environ.get("HOME", "")
-        if self.args.no_harness or not home_s or "AGENTS.md" not in self.new_managed: return
+        if self.args.no_harness or not home_s: return
         home = Path(os.path.expanduser(home_s))
         if str(self.ah) != os.path.realpath(str(home / ".agents")):
             print(f"  skipping harness wiring (custom AGENTS_HOME != {home / '.agents'})"); return
-        agents_md, src_md = self.ah / "AGENTS.md", self.repo / "AGENTS.md"
-        shash, shown = sha256_file(src_md), False
+        shown = False
         def header() -> None:
             nonlocal shown
             if not shown: print("\n=== Wiring installed harnesses ==="); shown = True
-        symlinks = [
-            ("Antigravity/Gemini CLI", home / ".gemini", "GEMINI.md", "gemini-GEMINI.md", None),
-            ("Codex", home / ".codex", "AGENTS.md", "codex-AGENTS.md", None),
-            ("Pi", home / ".pi" / "agent", "AGENTS.md", "pi-AGENTS.md", home / ".pi"),
-        ]
-        if self.args.claude:
-            symlinks.append(("Claude Code", home / ".claude", "CLAUDE.md", "claude-CLAUDE.md", None))
-        for label, parent, fname, bkey, guard in symlinks:
-            if guard and guard.is_symlink(): header(); self.warn(f"{label}: {guard} is a symlink — skipped"); continue
-            pk, _ = lstat_mode(parent)
-            if pk == "missing": continue
-            header()
-            if pk != "dir": self.warn(f"{label}: {parent} is not a real directory — skipped"); continue
-            dest = parent / fname
+
+        def atomic_symlink(target: Path, dest: Path) -> None:
+            tmp = dest.parent / f"{TMP_PREFIX}.link.{os.urandom(6).hex()}"
+            os.symlink(target, tmp); self.temps.add(tmp)
+            try:
+                os.replace(tmp, dest); self.temps.discard(tmp)
+            except Exception:
+                tmp.unlink(missing_ok=True); self.temps.discard(tmp); raise
+
+        def wire_symlink(label: str, dest: Path, target: Path, bkey: str, shash: str) -> None:
             dk, _ = lstat_mode(dest)
             if dk == "missing":
-                print(f"LINK: {label} ({dest} -> {agents_md})")
-                if not self.args.dry_run: os.symlink(agents_md, dest)
-                self.c["installs"] += 1; continue
-            if dk == "link" and os.path.realpath(os.path.join(str(dest.parent), os.readlink(dest))) == str(agents_md):
-                print(f"SKIP: {label} ({dest} already linked)"); self.c["skips"] += 1; continue
-            if dk not in ("link", "reg"):
-                self.warn(f"{dest}: directory or special file — skipped"); continue
-            if not self.args.force:
-                self.warn(f"{dest}: existing {'symlink' if dk == 'link' else 'file'} — skipped (use --force to back up and replace)"); continue
-            print(f"UPDATE: {label} ({dest} -> {agents_md})"); self.backup(f"harness/{bkey}", dest)
-            if not self.args.dry_run:
-                tmp = dest.parent / f"{TMP_PREFIX}.link.{os.urandom(6).hex()}"
-                os.symlink(agents_md, tmp); self.temps.add(tmp); os.replace(tmp, dest); self.temps.discard(tmp)
-            self.c["updates"] += 1
-
-        # Octet opens ~/.octet/AGENTS.md with O_NOFOLLOW — must be a regular file, never a symlink
-        octet_dir = home / ".octet"
-        ok_kind, _ = lstat_mode(octet_dir)
-        if ok_kind == "missing": return
-        header()
-        if ok_kind != "dir": self.warn(f"Octet: {octet_dir} is not a real directory — skipped"); return
-        dest = octet_dir / "AGENTS.md"
-        dk, _ = lstat_mode(dest)
-        if dk == "missing":
-            print(f"INSTALL: Octet ({dest}, regular-file copy)")
-            if not self.args.dry_run: self.write_atomic(src_md, dest)
-            self.c["installs"] += 1
-        elif dk == "link":
-            print(f"UPDATE: Octet ({dest}, replacing symlink with regular-file copy)")
-            self.backup("harness/octet-AGENTS.md", dest)
-            if not self.args.dry_run: self.write_atomic(src_md, dest)
-            self.c["updates"] += 1
-        elif dk == "reg":
-            dhash = sha256_file(dest)
-            if dhash == shash: print(f"SKIP: Octet ({dest}, identical)"); self.c["skips"] += 1
-            elif dhash == self.old_managed.get("AGENTS.md") or self.args.force:
-                print(f"UPDATE: Octet ({dest}, regular-file copy)")
-                if dhash != self.old_managed.get("AGENTS.md"): self.backup("harness/octet-AGENTS.md", dest)
-                if not self.args.dry_run: self.write_atomic(src_md, dest)
+                print(f"LINK: {label} ({dest} -> {target})")
+                if not self.args.dry_run: os.symlink(target, dest)
+                self.c["installs"] += 1
+            elif dk == "link" and os.path.realpath(os.path.join(str(dest.parent), os.readlink(dest))) == str(target):
+                print(f"SKIP: {label} ({dest} already linked)"); self.c["skips"] += 1
+            elif dk == "reg" and sha256_file(dest) == shash:
+                print(f"UPDATE: {label} ({dest} -> {target}, replacing identical file)")
+                if not self.args.dry_run: atomic_symlink(target, dest)
                 self.c["updates"] += 1
+            elif dk not in ("link", "reg"):
+                self.warn(f"{dest}: directory or special file — skipped")
+            elif not self.args.force:
+                self.warn(f"{dest}: existing {'symlink' if dk == 'link' else 'file'} — skipped (use --force to back up and replace)")
             else:
-                self.warn(f"{dest}: customized regular file — skipped (use --force to back up and overwrite)")
-        else:
-            self.warn(f"{dest}: directory or special file — skipped")
+                print(f"UPDATE: {label} ({dest} -> {target})"); self.backup(f"harness/{bkey}", dest)
+                if not self.args.dry_run: atomic_symlink(target, dest)
+                self.c["updates"] += 1
+
+        def wire_copy(label: str, dest: Path, src: Path, bkey: str, shash: str, old_hash: str | None) -> None:
+            dk, _ = lstat_mode(dest)
+            if dk == "missing":
+                print(f"INSTALL: {label} ({dest}, regular-file copy)")
+                if not self.args.dry_run: self.write_atomic(src, dest)
+                self.c["installs"] += 1
+            elif dk == "link":
+                print(f"UPDATE: {label} ({dest}, replacing symlink with regular-file copy)")
+                self.backup(f"harness/{bkey}", dest)
+                if not self.args.dry_run: self.write_atomic(src, dest)
+                self.c["updates"] += 1
+            elif dk == "reg":
+                dhash = sha256_file(dest)
+                if dhash == shash:
+                    print(f"SKIP: {label} ({dest}, identical)"); self.c["skips"] += 1
+                elif (old_hash is not None and dhash == old_hash) or self.args.force:
+                    print(f"UPDATE: {label} ({dest}, regular-file copy)")
+                    if not (old_hash is not None and dhash == old_hash): self.backup(f"harness/{bkey}", dest)
+                    if not self.args.dry_run: self.write_atomic(src, dest)
+                    self.c["updates"] += 1
+                else:
+                    self.warn(f"{dest}: customized regular file — skipped (use --force to back up and overwrite)")
+            else:
+                self.warn(f"{dest}: directory or special file — skipped")
+
+        if "AGENTS.md" in self.new_managed:
+            agents_md, src_md = self.ah / "AGENTS.md", self.repo / "AGENTS.md"
+            shash = self.new_managed["AGENTS.md"]
+            symlinks = [
+                ("Antigravity/Gemini CLI", home / ".gemini", "GEMINI.md", "gemini-GEMINI.md", None),
+                ("Codex", home / ".codex", "AGENTS.md", "codex-AGENTS.md", None),
+                ("Pi", home / ".pi" / "agent", "AGENTS.md", "pi-AGENTS.md", home / ".pi"),
+            ]
+            if self.args.claude:
+                symlinks.append(("Claude Code", home / ".claude", "CLAUDE.md", "claude-CLAUDE.md", None))
+            for label, parent, fname, bkey, guard in symlinks:
+                if guard and guard.is_symlink(): header(); self.warn(f"{label}: {guard} is a symlink — skipped"); continue
+                pk, _ = lstat_mode(parent)
+                if pk == "missing": continue
+                header()
+                if pk != "dir": self.warn(f"{label}: {parent} is not a real directory — skipped"); continue
+                wire_symlink(label, parent / fname, agents_md, bkey, shash)
+
+            # Octet opens ~/.octet/AGENTS.md with O_NOFOLLOW — must be a regular file, never a symlink
+            octet_dir = home / ".octet"
+            ok_kind, _ = lstat_mode(octet_dir)
+            if ok_kind != "missing":
+                header()
+                if ok_kind != "dir": self.warn(f"Octet: {octet_dir} is not a real directory — skipped")
+                else: wire_copy("Octet", octet_dir / "AGENTS.md", src_md, "octet-AGENTS.md", shash, self.old_managed.get("AGENTS.md"))
+
+        managed_prompts = [rel for rel in sorted(self.new_managed) if rel.startswith("prompts/") and rel.endswith(".md")]
+        if managed_prompts:
+            prompt_targets = [
+                ("OpenCode", home / ".config" / "opencode", "commands", "opencode-commands", home / ".config", "link"),
+                ("Pi", home / ".pi" / "agent", "prompts", "pi-prompts", home / ".pi", "link"),
+                ("Octet", home / ".octet", "prompts", "octet-prompts", None, "copy"),
+            ]
+            for label, root, sub, bprefix, guard, mode in prompt_targets:
+                if guard and guard.is_symlink(): header(); self.warn(f"{label} prompts: {guard} is a symlink — skipped"); continue
+                rk, _ = lstat_mode(root)
+                if rk == "missing": continue
+                header()
+                if rk != "dir": self.warn(f"{label} prompts: {root} is not a real directory — skipped"); continue
+                pdir = root / sub
+                pk, _ = lstat_mode(pdir)
+                if pk == "missing":
+                    if not self.args.dry_run: pdir.mkdir()
+                elif pk != "dir":
+                    self.warn(f"{label} prompts: {pdir} is not a real directory — skipped"); continue
+                for rel in managed_prompts:
+                    fname, src, target, shash = Path(rel).name, self.src_path[rel], self.ah / rel, self.new_managed[rel]
+                    bkey = f"{bprefix}-{fname}"
+                    if mode == "link": wire_symlink(f"{label} prompt", pdir / fname, target, bkey, shash)
+                    else: wire_copy(f"{label} prompt", pdir / fname, src, bkey, shash, self.old_managed.get(rel))
 
     def bootstrap_wiki(self) -> None:
         if self.args.no_wiki: return
@@ -401,7 +445,7 @@ class Bootstrap:
                         for fn in sorted(fnames):
                             if (f := dp / fn).is_file() and not f.is_symlink():
                                 self.src_path[f"skills/{entry.name}/{f.relative_to(entry).as_posix()}"] = f
-            for sec in ("scripts", "conventions"):
+            for sec in ("scripts", "conventions", "prompts"):
                 if (sdir := self.repo / sec).is_dir():
                     for e in sorted(sdir.iterdir()):
                         if e.is_file() and not e.is_symlink(): self.src_path[f"{sec}/{e.name}"] = e
@@ -410,7 +454,7 @@ class Bootstrap:
                     txt = lock.read_text(encoding="utf-8", errors="ignore")
                     for sk in self.shipped_skills:
                         if sk in txt: self.warn(f"another manager appears to own skill '{sk}' (mentioned in {lock}); installing occams copy anyway.")
-            dirs = ["", "skills", "scripts", "conventions", "repos", "scratch", ".occams-agentic"] + ([] if self.args.no_wiki else ["wiki"])
+            dirs = ["", "skills", "scripts", "conventions", "prompts", "repos", "scratch", ".occams-agentic"] + ([] if self.args.no_wiki else ["wiki"])
             for rel in dirs:
                 d = self.ah / rel if rel else self.ah
                 if not d.is_dir():

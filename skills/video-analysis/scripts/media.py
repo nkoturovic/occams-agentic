@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""media.py - local media toolkit for agents (Python stdlib + ffmpeg).
+
+  probe    duration, streams, subtitles, Obsidian vault, optional sample frames
+  scenes   keyframes at visual changes -> scenes.json + keyframes/frame_NNN.jpg
+  clip     size-bounded MP4 excerpt of a time range
+  fuse     outline + transcript + scenes -> one evidence bundle per section
+  analyze  describe a video or images through an OpenAI-compatible multimodal API
+
+Only `analyze` uses the network. Times accept seconds, MM:SS, or HH:MM:SS.
+"""
+
+from __future__ import annotations
+
+import argparse, base64, bisect, json, math, os, re, shutil, statistics, subprocess, sys, tempfile, unicodedata
+import urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+NUM = r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+IMAGE_MIME = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".webp": "webp", ".gif": "gif"}
+VIDEO_MIME = {".mp4": "mp4", ".mpeg": "mpeg", ".mov": "mov", ".avi": "avi", ".flv": "x-flv", ".mpg": "mpg",
+              ".webm": "webm", ".wmv": "wmv", ".mkv": "x-matroska", ".3gpp": "3gpp", ".3gp": "3gpp"}
+SHRINK_LADDER = ((720, 1.0), (640, 0.5), (480, 0.3))  # (max height, fps), tried in order until the file fits
+NOISE_WINDOW, NOISE_FACTOR = 60, 8.0  # a cut must exceed 8x the median score of the surrounding +-30 s
+DEFAULT_BASE, DEFAULT_MODEL = "https://openrouter.ai/api/v1", "~google/gemini-flash-latest"
+CLOUD_KEYS = {"openrouter.ai": "OPENROUTER_API_KEY", "api.openai.com": "OPENAI_API_KEY"}
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+CUE_RE = re.compile(r"(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[ \t]*-->[ \t]*(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[^\n]*\n(.*?)(?=\n[ \t]*\n|\Z)", re.S)
+TAG_RE = re.compile(r"<[^>]*>|\{\\[^}]*\}")
+OWN_KEYS = {"id", "start", "end", "start_time", "end_time", "quotes", "timeline"}  # section fields that fuse computes
+
+
+# -- shared helpers --------------------------------------------------------
+
+def die(msg: str) -> None:
+    sys.exit(f"Error: {msg}")
+
+
+def run(*cmd: str) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+
+
+def need(*bins: str) -> None:
+    if missing := [b for b in bins if not shutil.which(b)]:
+        die(f"{' and '.join(missing)} required on PATH")
+
+
+def existing(raw: str, label: str) -> Path:
+    if not (path := Path(raw)).is_file():
+        die(f"{label} not found: {raw}")
+    return path
+
+
+def seconds(raw: object) -> float:
+    """Parse 90, "90.5", "1:30", or "0:01:30,500" into seconds."""
+    parts = str(raw).strip().replace(",", ".").split(":")
+    value = sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts))) if 1 <= len(parts) <= 3 else -1.0
+    if not 0 <= value < math.inf:
+        raise ValueError(f"invalid time: {raw!r}")
+    return value
+
+
+def clock(sec: float) -> str:
+    """MM:SS, or H:MM:SS past the hour."""
+    s = max(0, int(sec))
+    h, m = divmod(s // 60, 60)
+    return f"{h}:{m:02d}:{s % 60:02d}" if h else f"{m:02d}:{s % 60:02d}"
+
+
+def load_json(path: Path, label: str):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        die(f"cannot read {label} {path}: {e}")
+
+
+def dump_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def media_info(media: Path) -> tuple[float, int, list[dict]]:
+    """(duration in seconds, size in bytes, streams) from ffprobe."""
+    need("ffprobe")
+    res = run("ffprobe", "-v", "error", "-show_entries",
+              "format=duration,size:stream=codec_type,codec_name,width,height:stream_disposition=attached_pic:stream_tags=language",
+              "-of", "json", str(media))
+    if res.returncode != 0:
+        die(f"ffprobe failed: {res.stderr.strip()[-300:] or 'unreadable media'}")
+    try:
+        info = json.loads(res.stdout)
+        fmt = info.get("format") or {}
+        dur = float(fmt.get("duration") or 0)
+    except (ValueError, TypeError, AttributeError):
+        die(f"ffprobe returned no usable duration for {media}")
+    if dur <= 0:
+        die(f"ffprobe reports a non-positive duration for {media}")
+    try:
+        size = int(fmt.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return dur, size if size > 0 else media.stat().st_size, info.get("streams") or []
+
+
+def grab(video: Path, t: float, dest: Path, height: int) -> bool:
+    """Write the frame at t seconds as a JPEG at most `height` px tall."""
+    res = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", str(video),
+                          "-vf", f"scale=-2:'min({height},ih)'", "-frames:v", "1", "-q:v", "2", str(dest)], capture_output=True)
+    return res.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
+
+
+def shrink(src: Path, dest: Path, max_mb: float, window: tuple[str, ...] = ()) -> str:
+    """Re-encode src (or a -ss/-to window of it) until it fits max_mb; return "" on success, else the reason."""
+    enc = run("ffmpeg", "-hide_banner", "-encoders").stdout
+    codec = (["-c:v", "libx264", "-crf", "28", "-preset", "veryfast"] if "libx264" in enc
+             else ["-c:v", "libopenh264", "-allow_skip_frames", "1"] if "libopenh264" in enc else ["-c:v", "mpeg4", "-q:v", "6"])
+    reason = ""
+    for height, fps in SHRINK_LADDER:
+        dest.unlink(missing_ok=True)
+        res = run("ffmpeg", "-y", "-v", "error", *window, "-i", str(src), "-vf", f"fps={fps},scale=-2:'min({height},trunc(ih/2)*2)'",
+                  *codec, "-c:a", "aac", "-ac", "1", "-b:a", "48k", str(dest))
+        if res.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
+            reason = (res.stderr or res.stdout or f"ffmpeg exit status {res.returncode}").strip()[-300:]
+        elif dest.stat().st_size <= max_mb * 1048576:
+            return ""
+        else:
+            reason = f"still {dest.stat().st_size / 1048576:.2f} MB at {height}p, {fps:g} fps"
+    dest.unlink(missing_ok=True)
+    return reason
+
+
+# -- probe -----------------------------------------------------------------
+
+def cmd_probe(a: argparse.Namespace) -> int:
+    if a.frames < 0 or (a.frames and not a.out):
+        die("--frames needs a count >= 0 and --out DIR")
+    media = existing(a.media, "media file").resolve()
+    dur, size, streams = media_info(media)
+    video = next((s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")), None)
+    out = Path(a.out).resolve() if a.out else None
+    samples: list[dict] = []
+    if video and a.frames:
+        need("ffmpeg")
+        out.mkdir(parents=True, exist_ok=True)
+        shots = [(dur * (2 * i + 1) / (2 * a.frames), out / f"sample_{i + 1:02d}.jpg") for i in range(a.frames)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            done = list(pool.map(lambda shot: grab(media, shot[0], shot[1], 720), shots))
+        samples = [{"time": clock(t), "path": str(p)} for (t, p), good in zip(shots, done) if good]
+    vault = next((str(d) for start in (out, media.parent, Path.cwd().resolve()) if start
+                  for d in (start, *start.parents) if (d / ".obsidian").is_dir()), None)
+    print(json.dumps({
+        "path": str(media), "duration_seconds": round(dur, 2), "duration": clock(dur), "size_mb": round(size / 1048576, 2),
+        "has_video": video is not None, "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+        "resolution": f"{video['width']}x{video['height']}" if video and video.get("width") and video.get("height") else None,
+        "subtitles": {
+            "sidecar": sorted(str(p) for p in media.parent.iterdir() if p.suffix.lower() in (".srt", ".vtt")
+                              and (p.stem == media.stem or p.stem.startswith(media.stem + "."))),
+            "embedded": [f"{(s.get('tags') or {}).get('language', 'und')}:{s.get('codec_name', '?')}"
+                         for s in streams if s.get("codec_type") == "subtitle"],
+        },
+        "obsidian_vault": vault, "sample_frames": samples,
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
+# -- scenes ----------------------------------------------------------------
+
+def scene_scores(video: Path) -> list[tuple[float, float]]:
+    """One downscaled pass at 2 fps: (time, score) per frame, score = share of the picture that changed."""
+    res = run("ffmpeg", "-hide_banner", "-v", "error", "-an", "-sn", "-dn", "-i", str(video),
+              "-vf", "fps=2,scale=320:-2,select='gte(scene,0)',metadata=print:file=-", "-f", "null", "-")
+    if res.returncode != 0:
+        die(f"ffmpeg scene scoring failed: {res.stderr.strip()[-300:]}")
+    scores, t = [], None
+    for line in res.stdout.splitlines():
+        if m := re.search(rf"pts_time:{NUM}", line):
+            t = float(m.group(1))
+        elif t is not None and (m := re.search(rf"lavfi\.scene_score={NUM}", line)):
+            scores.append((t, float(m.group(1))))
+            t = None
+    return scores
+
+
+def pick_cuts(scores: list[tuple[float, float]], floor: float, min_interval: float, budget: int) -> tuple[list[tuple[float, float]], float]:
+    """Strongest changes first: ([(time, score)], spacing used). Cuts stand clear of local motion and of each other."""
+    vals = [s for _, s in scores]
+    strong = [(s, t) for i, (t, s) in enumerate(scores) if s >= floor and t >= min_interval
+              and s >= NOISE_FACTOR * statistics.median(vals[max(0, i - NOISE_WINDOW): i + NOISE_WINDOW + 1])]
+    strong.sort(key=lambda c: (-c[0], c[1]))
+    gap = min_interval
+    while budget > 0:
+        cuts: list[tuple[float, float]] = []
+        for s, t in strong:
+            if all(abs(t - c) >= gap for c, _ in cuts):
+                cuts.append((t, s))
+        if len(cuts) <= budget:
+            return sorted(cuts), gap
+        gap *= 1.25  # too many cuts: demand more spacing, keeping the strongest in each neighbourhood
+    return [], gap
+
+
+def cmd_scenes(a: argparse.Namespace) -> int:
+    if a.max_frames < 1: die("--max-frames must be >= 1")
+    if a.min_interval <= 0: die("--min-interval must be > 0")
+    if not 0 < a.threshold < 1: die("--threshold must be between 0 and 1")
+    if a.max_gap is not None and a.max_gap <= 0: die("--max-gap must be > 0")
+    if a.height < 0: die("--height must be >= 0")
+    need("ffmpeg")
+    video = existing(a.video, "video").resolve()
+    dur, _, streams = media_info(video)
+    if not any(s.get("codec_type") == "video" for s in streams):
+        die(f"no video stream in {video}")
+    scores = scene_scores(video)
+    if not scores:
+        die(f"no video frames decoded from {video}")
+    dur = max(dur, scores[-1][0] + 0.5)  # containers sometimes report less than the video stream holds
+    cuts, spacing = pick_cuts(scores, a.threshold, a.min_interval, a.max_frames - 1)
+    edges, strength = [0.0, *(t for t, _ in cuts), dur], dict(cuts)
+    # Long scenes get periodic frames: always with --max-gap, otherwise only while the picture keeps changing.
+    busy = [a.max_gap is not None or sum(s for t, s in scores if lo + 1 < t < hi - 1) >= 3 * a.threshold
+            for lo, hi in zip(edges, edges[1:])]
+    max_gap = a.max_gap or max(30.0, dur / 12)
+    while True:
+        spans = []
+        for lo, hi, active in zip(edges, edges[1:], busy):
+            n = max(1, math.ceil((hi - lo) / max_gap - 1e-6)) if active else 1
+            spans += [(lo + i * (hi - lo) / n, lo + (i + 1) * (hi - lo) / n, strength.get(lo) if i == 0 else None) for i in range(n)]
+        if len(spans) <= a.max_frames:
+            break
+        max_gap *= 1.25
+
+    out = Path(a.out).resolve()
+    kf_dir = out / "keyframes"
+    kf_dir.mkdir(parents=True, exist_ok=True)
+    for stale in kf_dir.glob("frame_*.jpg"):
+        stale.unlink()
+    # Content accumulates within a scene (builds, handwriting, typing): shoot 2 s before it ends, never before its midpoint.
+    scenes = [{"scene_id": i, "start_seconds": round(lo, 2), "end_seconds": round(hi, 2), "start_time": clock(lo), "end_time": clock(hi),
+               "cut_score": round(score, 4) if score else None, "keyframe_seconds": round(max((lo + hi) / 2, hi - 2.0), 2),
+               "keyframe": str(kf_dir / f"frame_{i:03d}.jpg")} for i, (lo, hi, score) in enumerate(spans, 1)]
+
+    def shoot(scene: dict) -> None:
+        dest = Path(scene["keyframe"])
+        mid = (scene["start_seconds"] + scene["end_seconds"]) / 2
+        if not (grab(video, scene["keyframe_seconds"], dest, a.height) or grab(video, mid, dest, a.height)):
+            scene["keyframe"] = None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(shoot, scenes))
+    failed = sum(1 for s in scenes if not s["keyframe"])
+    dump_json(out / "scenes.json", {"video": str(video), "duration_seconds": round(dur, 2), "threshold": a.threshold,
+                                    "min_interval": round(spacing, 2), "max_gap": round(max_gap, 2), "scenes": scenes})
+    print(out / "scenes.json")
+    print(f"scenes: {len(scenes)} (cuts: {len(cuts)}, periodic: {len(scenes) - len(cuts) - 1}), keyframes failed: {failed}", file=sys.stderr)
+    if failed == len(scenes):
+        die("all keyframe extractions failed")
+    return 0
+
+
+# -- clip ------------------------------------------------------------------
+
+def cmd_clip(a: argparse.Namespace) -> int:
+    if a.max_mb <= 0: die("--max-mb must be > 0")
+    if a.end <= a.start: die("--end must be after --start")
+    need("ffmpeg")
+    video, out = existing(a.video, "video"), Path(a.out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    window, how = ("-ss", f"{a.start:.3f}", "-to", f"{a.end:.3f}"), "stream copy"
+    res = run("ffmpeg", "-y", "-v", "error", *window, "-i", str(video), "-c", "copy", "-avoid_negative_ts", "make_zero", str(out))
+    if res.returncode != 0 or not out.is_file() or not 0 < out.stat().st_size <= a.max_mb * 1048576:
+        how = "re-encoded"
+        if reason := shrink(video, out, a.max_mb, window):
+            die(f"cannot fit {clock(a.start)}-{clock(a.end)} into {a.max_mb:g} MB: {reason}")
+    print(out)
+    print(f"{clock(a.start)}-{clock(a.end)}, {out.stat().st_size / 1048576:.2f} MB, {how}", file=sys.stderr)
+    return 0
+
+
+# -- fuse ------------------------------------------------------------------
+
+def read_cues(path: Path) -> list[tuple[float, float, str]]:
+    """(start, end, text) cues from SRT, VTT, or Whisper JSON; markup stripped, rolling-caption repeats dropped."""
+    cues: list[tuple[float, float, str]] = []
+    if path.suffix.lower() == ".json":
+        data = load_json(path, "transcript")
+        try:
+            for it in (data.get("transcription") or data.get("segments") or []) if isinstance(data, dict) else data:
+                span = (it["offsets"]["from"] / 1000, it["offsets"]["to"] / 1000) if "offsets" in it else (float(it["start"]), float(it["end"]))
+                if text := " ".join(str(it.get("text", "")).split()):
+                    cues.append((*span, text))
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            die(f"unsupported transcript JSON in {path}: {e!r}")
+        return sorted(cues)
+    try:
+        raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, ValueError) as e:
+        die(f"cannot read transcript {path}: {e}")
+    last = ""
+    for m in CUE_RE.finditer(raw):
+        fresh = []
+        for line in m.group(3).splitlines():
+            line = " ".join(TAG_RE.sub("", line).split())
+            if line and line != last:
+                fresh.append(line)
+                last = line
+        if fresh:
+            cues.append((seconds(m.group(1)), seconds(m.group(2)), " ".join(fresh)))
+    return sorted(cues)
+
+
+def squash(text: str) -> str:
+    """Letters and digits only, case-folded, so quotes match the transcript regardless of punctuation and spacing."""
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
+
+
+def timeline(lo: float, hi: float, scenes: list[dict]) -> list[dict]:
+    """Tile [lo, hi) with the scenes shown during it; slivers under 3 s (or half a scene) join their neighbour."""
+    hits = [(min(hi, s["end_seconds"]) - max(lo, s["start_seconds"]), s) for s in scenes]
+    hits = [(overlap, s) for overlap, s in hits if overlap > 0]
+    keep = [s for overlap, s in hits if overlap >= min(3.0, (s["end_seconds"] - s["start_seconds"]) / 2)]
+    keep = keep or [s for _, s in sorted(hits, key=lambda h: -h[0])[:1]]
+    marks = [lo, *(max(lo, s["start_seconds"]) for s in keep[1:]), hi]
+    return [{"time": clock(start), "start": round(start, 2), "end": round(end, 2), "keyframe": s and s["keyframe"],
+             "continued": bool(s) and s["start_seconds"] < lo - 1, "lines": []}
+            for start, end, s in zip(marks, marks[1:], keep or [None])]
+
+
+def cmd_fuse(a: argparse.Namespace) -> int:
+    if not (a.transcript or a.scenes):
+        die("fuse needs --transcript, --scenes, or both")
+    outline = load_json(existing(a.outline, "outline"), "outline")
+    outline = {"sections": outline} if isinstance(outline, list) else outline
+    sections = outline.get("sections") if isinstance(outline, dict) else None
+    if not isinstance(sections, list) or not sections or not all(isinstance(s, dict) for s in sections):
+        die("the outline needs a non-empty \"sections\" list of objects")
+    cues = read_cues(existing(a.transcript, "transcript")) if a.transcript else []
+    scene_file = existing(a.scenes, "scenes file").resolve() if a.scenes else None
+    scene_doc = load_json(scene_file, "scenes file") if scene_file else {}
+    try:  # keep the scenes whose keyframe exists on screen, with paths resolved against the scenes file
+        scenes = [{"start_seconds": float(s["start_seconds"]), "end_seconds": float(s["end_seconds"]),
+                   "keyframe": str((scene_file.parent / s["keyframe"]).resolve())} for s in scene_doc.get("scenes") or [] if s.get("keyframe")]
+        total = max(float(scene_doc.get("duration_seconds") or 0), max((end for _, end, _ in cues), default=0.0))
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        die(f"unsupported scenes file {scene_file}: {e!r}")
+    if total <= 0:
+        die("no timing found: the transcript has no cues and the scenes file has no duration")
+    if a.transcript and not cues:
+        print(f"Warning: no cues found in {a.transcript}", file=sys.stderr)
+
+    problems, starts = [], []
+    for i, sec in enumerate(sections, 1):
+        if not str(sec.get("title") or "").strip():
+            problems.append(f"section {i}: missing title")
+        try:
+            start = 0.0 if i == 1 else seconds(sec.get("start"))
+        except ValueError:
+            problems.append(f"section {i}: missing or invalid start {sec.get('start')!r}")
+            continue
+        if starts and start <= starts[-1]:
+            problems.append(f"section {i}: start {clock(start)} is not after the previous section")
+        elif start >= total:
+            problems.append(f"section {i}: start {clock(start)} is past the end of the recording ({clock(total)})")
+        else:
+            starts.append(start)
+    if problems:
+        die("invalid outline:\n  " + "\n  ".join(problems))
+
+    ends, cue_starts = [*starts[1:], total], [c[0] for c in cues]
+    first = [bisect.bisect_left(cue_starts, s) for s in starts] + [len(cues)]  # section i owns cues[first[i]:first[i + 1]]
+    offsets, hay = [], ""  # where each cue begins in the squashed transcript
+    for _, _, text in cues:
+        offsets.append(len(hay))
+        hay += squash(text)
+    offsets.append(len(hay))
+
+    out = Path(a.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    for stale in out.glob("[0-9]*.json"):
+        stale.unlink()
+    width, docs = max(2, len(str(len(sections)))), []
+    for i, sec in enumerate(sections):
+        quotes = []
+        for q in sec.get("quotes") or []:
+            q = dict(q) if isinstance(q, dict) else {"text": str(q)}
+            needle = squash(str(q.get("text", "")))
+            pos = hay.find(needle, offsets[first[i]]) if needle else -1
+            if not 0 <= pos < offsets[first[i + 1]]:
+                elsewhere = hay.find(needle) if needle else -1
+                where = f"it is spoken at {clock(cues[bisect.bisect_right(offsets, elsewhere) - 1][0])}" if elsewhere >= 0 else "it is nowhere in the transcript"
+                problems.append(f"section {i + 1}: quote not verbatim in this section ({where}): {q.get('text')!r}")
+                continue
+            quotes.append({**q, "time": clock(cues[bisect.bisect_right(offsets, pos) - 1][0])})
+        spans = timeline(starts[i], ends[i], scenes)
+        span_starts = [sp["start"] for sp in spans]
+        for start, _, text in cues[first[i]:first[i + 1]]:
+            spans[max(0, bisect.bisect_right(span_starts, start) - 1)]["lines"].append(f"[{clock(start)}] {text}")
+        docs.append({"id": i + 1, **{k: v for k, v in sec.items() if k not in OWN_KEYS},
+                     "start": round(starts[i], 2), "end": round(ends[i], 2), "start_time": clock(starts[i]), "end_time": clock(ends[i]),
+                     "quotes": quotes, "timeline": spans})
+    if problems:
+        die("unverified quotes (copy them exactly from the transcript, or drop them):\n  " + "\n  ".join(problems))
+
+    index = []
+    for doc in docs:
+        path = out / f"{doc['id']:0{width}d}.json"
+        dump_json(path, doc)
+        frames = len({sp["keyframe"] for sp in doc["timeline"] if sp["keyframe"]})
+        lines = sum(len(sp["lines"]) for sp in doc["timeline"])
+        index.append({"id": doc["id"], "title": doc["title"], "start_time": doc["start_time"], "end_time": doc["end_time"],
+                      "frames": frames, "lines": lines, "file": str(path)})
+        print(f"{path.name}  {doc['start_time']}-{doc['end_time']}  frames={frames}  lines={lines}  {doc['title']}")
+        if cues and not lines:
+            print(f"Warning: section {doc['id']} has no transcript lines", file=sys.stderr)
+    dump_json(out / "index.json", {**{k: v for k, v in outline.items() if k != "sections"}, "media": scene_doc.get("video"),
+                                   "duration_seconds": round(total, 2), "sections": index})
+    return 0
+
+
+# -- analyze ---------------------------------------------------------------
+
+def resolve_endpoint() -> tuple[str, str]:
+    """(chat-completions URL, API key). Ambient cloud keys go only to their own https host; loopback needs no key."""
+    base = (os.environ.get("VIDEO_API_BASE") or DEFAULT_BASE).rstrip("/")
+    endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    parsed = urllib.parse.urlparse(endpoint)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        die(f"invalid VIDEO_API_BASE URL: {base}")
+    ambient = CLOUD_KEYS.get(host) if parsed.scheme == "https" else None
+    key = os.environ.get("VIDEO_API_KEY") or (os.environ.get(ambient) or "" if ambient else "")
+    if not key and host not in LOOPBACK_HOSTS:
+        die(f"set VIDEO_API_KEY or {ambient} in the environment." if ambient
+            else f"set VIDEO_API_KEY in the environment for custom endpoint {parsed.scheme}://{host}.")
+    return endpoint, key
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # never forward the key or the media to another host
+        return None
+
+
+def ask(endpoint: str, key: str, model: str, parts: list[dict], timeout: int) -> str:
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": parts}]}).encode("utf-8")
+    with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(endpoint, data=body, headers=headers), timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("API response is not a JSON object")
+    if err := data.get("error"):
+        raise RuntimeError(f"API error: {err.get('message') if isinstance(err, dict) else err}")
+    choices = data.get("choices")
+    msg = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not content:
+        raise RuntimeError("API returned reasoning_content with empty content" if isinstance(msg, dict) and msg.get("reasoning_content")
+                           else "API response missing message content")
+    return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+
+
+def data_uri(path: Path, mime: str) -> str:
+    return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+
+
+def cmd_analyze(a: argparse.Namespace) -> int:
+    files = [existing(f, "file") for f in a.files]
+    if a.max_mb <= 0: die("--max-mb must be > 0")
+    if a.frames < 0: die("--frames must be >= 0")
+    images = [f for f in files if f.suffix.lower() in IMAGE_MIME]
+    if len(images) not in (0, len(files)) or (not images and len(files) > 1):
+        die("pass either one video or one or more images")
+    endpoint, key = resolve_endpoint()
+    prompt, mode = a.prompt or "Describe in detail what is shown.", "images" if images else "frames" if a.frames else "video"
+    with tempfile.TemporaryDirectory(prefix="media-analyze-") as tmp:
+        if mode == "video":
+            target, size_mb = files[0], files[0].stat().st_size / 1048576
+            if size_mb > a.max_mb:
+                if not a.compress:
+                    die(f"video is {size_mb:.1f} MB (limit {a.max_mb:g} MB). Re-run with --compress or --frames N.")
+                need("ffmpeg")
+                target = Path(tmp) / "compressed.mp4"
+                if reason := shrink(files[0], target, a.max_mb):
+                    die(f"cannot compress below --max-mb {a.max_mb:g}: {reason}. Try --frames N.")
+            parts = [{"type": "video_url", "video_url": {"url": data_uri(target, f"video/{VIDEO_MIME.get(target.suffix.lower(), 'mp4')}")}},
+                     {"type": "text", "text": prompt}]
+        else:
+            shots = [(f, f.name) for f in images]
+            if mode == "frames":
+                need("ffmpeg")
+                dur = media_info(files[0])[0]
+                times = [dur * (2 * i + 1) / (2 * a.frames) for i in range(a.frames)]
+                shots = [(p, clock(t)) for i, t in enumerate(times) if grab(files[0], t, p := Path(tmp) / f"frame_{i + 1:03d}.jpg", 1080)]
+                if not shots:
+                    die("could not extract any frame from the video")
+            legend = ", ".join(f"{i}={label}" for i, (_, label) in enumerate(shots, 1))
+            parts = [{"type": "image_url", "image_url": {"url": data_uri(p, f"image/{IMAGE_MIME[p.suffix.lower()]}")}} for p, _ in shots]
+            parts.append({"type": "text", "text": f"{'Frames at' if mode == 'frames' else 'Images in order'}: {legend}\n\n{prompt}"})
+        print(f"Asking {a.model} about {len(files)} file(s) as {mode}...", file=sys.stderr)
+        try:
+            content = ask(endpoint, key, a.model, parts, a.timeout)
+        except urllib.error.HTTPError as e:
+            hint = " Hint: the endpoint may be image-only; retry with --frames 8." if mode == "video" and e.code in (400, 422) else ""
+            die(f"API HTTP error ({e.code}): {e.read(4096).decode('utf-8', errors='replace')[:400]}{hint}")
+        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError) as e:
+            die(str(e))
+    print(json.dumps({"model": a.model, "mode": mode, "files": [str(f) for f in files], "content": content}, indent=2, ensure_ascii=False)
+          if a.as_json else content)
+    return 0
+
+
+# -- cli -------------------------------------------------------------------
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="media.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{probe,scenes,clip,fuse,analyze}")
+
+    s = sub.add_parser("probe", help="print media facts as JSON")
+    s.add_argument("media", help="audio or video file")
+    s.add_argument("--frames", type=int, default=0, help="also save N evenly spaced 720p sample frames (needs --out)")
+    s.add_argument("--out", help="directory for sample_NN.jpg; its ancestors are also checked for an Obsidian vault")
+    s.set_defaults(func=cmd_probe)
+
+    s = sub.add_parser("scenes", help="write scenes.json and one keyframe per scene")
+    s.add_argument("video")
+    s.add_argument("--out", required=True, help="output directory (scenes.json + keyframes/)")
+    s.add_argument("--max-frames", type=int, default=120, help="keyframe budget; the strongest changes win (default: 120)")
+    s.add_argument("--min-interval", type=float, default=5.0, help="minimum seconds between cuts (default: 5)")
+    s.add_argument("--max-gap", type=float, help="longest stretch without a keyframe, in seconds (default: max(30, duration/12), "
+                                                 "applied only while the picture keeps changing; set it to force a steady cadence)")
+    s.add_argument("--threshold", type=float, default=0.003, help="smallest share of the picture that counts as a change (default: 0.003)")
+    s.add_argument("--height", type=int, default=1080, help="maximum keyframe height in px; 0 keeps the source size (default: 1080)")
+    s.set_defaults(func=cmd_scenes)
+
+    s = sub.add_parser("clip", help="cut a time range into an MP4 that fits a size limit")
+    s.add_argument("video")
+    s.add_argument("--start", type=seconds, required=True, help="seconds, MM:SS, or HH:MM:SS")
+    s.add_argument("--end", type=seconds, required=True)
+    s.add_argument("--out", required=True, help="output .mp4 path")
+    s.add_argument("--max-mb", type=float, default=18.0, help="size limit; stream copy first, then re-encode down (default: 18)")
+    s.set_defaults(func=cmd_clip)
+
+    s = sub.add_parser("fuse", help="check an outline against the transcript and write per-section bundles")
+    s.add_argument("--outline", required=True, help='JSON: {"sections": [{"title", "start", "quotes"?, ...}], ...}')
+    s.add_argument("--transcript", help="SRT, VTT, or Whisper JSON")
+    s.add_argument("--scenes", help="scenes.json from `scenes`")
+    s.add_argument("--out", required=True, help="output directory (NN.json per section + index.json)")
+    s.set_defaults(func=cmd_fuse)
+
+    s = sub.add_parser("analyze", help="ask a multimodal API about one video or several images",
+                       formatter_class=argparse.RawDescriptionHelpFormatter, epilog=(
+                           "environment:\n"
+                           "  OPENROUTER_API_KEY, OPENAI_API_KEY  ambient keys, sent only to https://openrouter.ai / https://api.openai.com\n"
+                           "  VIDEO_API_BASE, VIDEO_API_KEY       any OpenAI-compatible endpoint and its key (loopback hosts need none)\n"
+                           f"  VIDEO_MODEL                         model override (default: {DEFAULT_MODEL})"))
+    s.add_argument("files", nargs="+", help="one video, or one or more images")
+    s.add_argument("-p", "--prompt", help="what to look for")
+    s.add_argument("-m", "--model", default=os.environ.get("VIDEO_MODEL") or DEFAULT_MODEL)
+    s.add_argument("--frames", type=int, default=0, help="send N evenly spaced timestamped frames instead of the video")
+    s.add_argument("--compress", action="store_true", help="downscale a video that exceeds --max-mb")
+    s.add_argument("--max-mb", type=float, default=20.0, help="largest inline video (default: 20)")
+    s.add_argument("--json", action="store_true", dest="as_json", help="print a JSON envelope instead of the bare answer")
+    s.add_argument("--timeout", type=int, default=180, help="HTTP timeout in seconds (default: 180)")
+    s.set_defaults(func=cmd_analyze)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# tests/test-all.sh — hermetic test suite for occams-agentic v2.1
+# tests/test-all.sh — hermetic test suite for occams-agentic v2.2
 # Fully hermetic: never touches real $HOME or ~/.agents/, zero external network calls.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 required" >&2; exit 1; }
 bash -n "$REPO_ROOT/bin/bootstrap.sh"
-bash -n "$REPO_ROOT/scripts/transcribe"
+for f in "$REPO_ROOT"/skills/*/scripts/transcribe; do bash -n "$f"; done
 
 exec python3 -B - "$REPO_ROOT" <<'PY'
 from __future__ import annotations
@@ -56,7 +56,7 @@ def snapshot(root: Path, skip_manifest: bool = False) -> list[str]:
         for name in dnames + fnames:
             p = Path(dp) / name
             rel = p.relative_to(root).as_posix()
-            if skip_manifest and rel == ".occams-agentic/manifest.json":
+            if skip_manifest and rel.endswith(".occams-agentic/manifest.json"):
                 continue
             st = os.lstat(p)
             m = stat.S_IMODE(st.st_mode)
@@ -395,6 +395,101 @@ def test_bootstrap() -> None:
     ok("bootstrap multi-harness wiring: Gemini/Codex/Pi, Octet O_NOFOLLOW/symlink/FIFO/dir guards, opt-in --claude, --force, --no-wiki/--no-harness")
 
 
+def test_prompts() -> None:
+    case, src, home, ah = new_case("prompts-wiring")
+    (src / "prompts").mkdir()
+    notes_v1 = "---\ndescription: Take notes\n---\nBody notes v1\n"
+    wiki_v1 = "---\ndescription: Show wiki\n---\nBody wiki v1\n"
+    (src / "prompts/notes.md").write_text(notes_v1)
+    (src / "prompts/wiki.md").write_text(wiki_v1)
+    for d in (".config/opencode/commands", ".pi/agent/prompts", ".octet/prompts", ".claude"):
+        (home / d).mkdir(parents=True)
+    # Pre-existing identical files in OpenCode + Octet; customized files in Pi + Octet
+    (home / ".config/opencode/commands/notes.md").write_text(notes_v1)
+    (home / ".octet/prompts/notes.md").write_text(notes_v1)
+    (home / ".pi/agent/prompts/notes.md").write_text("custom pi notes\n")
+    (home / ".octet/prompts/wiki.md").write_text("custom octet wiki\n")
+
+    # --dry-run makes zero filesystem changes
+    snap_pre = snapshot(home)
+    out = bs(src, home, ah, "--dry-run", "--no-wiki")
+    for tok in ("INSTALL: prompts/notes.md", "INSTALL: prompts/wiki.md", "replacing identical file",
+                "LINK: OpenCode prompt", "LINK: Pi prompt", "SKIP: Octet prompt",
+                "existing file — skipped", "customized regular file — skipped"):
+        assert tok in out, f"missing {tok} in:\n{out}"
+    assert snapshot(home) == snap_pre
+
+    # Real run without --force: prompts installed & recorded in manifest v2; identical upgraded/kept silently; customized skipped; ~/.claude untouched
+    out = bs(src, home, ah, "--no-wiki")
+    mf = manifest(ah)
+    assert (ah / "prompts/notes.md").read_text() == notes_v1 and mf["managed"]["prompts/notes.md"] == sha256(src / "prompts/notes.md")
+    assert (ah / "prompts/wiki.md").read_text() == wiki_v1 and mf["managed"]["prompts/wiki.md"] == sha256(src / "prompts/wiki.md")
+    oc_notes, oc_wiki = home / ".config/opencode/commands/notes.md", home / ".config/opencode/commands/wiki.md"
+    pi_notes, pi_wiki = home / ".pi/agent/prompts/notes.md", home / ".pi/agent/prompts/wiki.md"
+    ox_notes, ox_wiki = home / ".octet/prompts/notes.md", home / ".octet/prompts/wiki.md"
+    assert oc_notes.is_symlink() and os.path.realpath(oc_notes) == str(ah / "prompts/notes.md")
+    assert oc_wiki.is_symlink() and os.path.realpath(oc_wiki) == str(ah / "prompts/wiki.md")
+    assert pi_wiki.is_symlink() and os.path.realpath(pi_wiki) == str(ah / "prompts/wiki.md")
+    assert not pi_notes.is_symlink() and pi_notes.read_text() == "custom pi notes\n"
+    assert ox_notes.is_file() and not ox_notes.is_symlink() and ox_notes.read_text() == notes_v1
+    assert ox_wiki.is_file() and not ox_wiki.is_symlink() and ox_wiki.read_text() == "custom octet wiki\n"
+    assert not (ah / ".occams-agentic/backups").exists()  # identical file upgrade creates no backup
+    assert list((home / ".claude").iterdir()) == []  # Firewall A: ~/.claude untouched
+
+    # --force backs up & replaces customized files; even with --claude, zero prompts ever written into ~/.claude/
+    bs(src, home, ah, "--force", "--claude", "--no-wiki")
+    assert pi_notes.is_symlink() and os.path.realpath(pi_notes) == str(ah / "prompts/notes.md")
+    assert ox_wiki.is_file() and not ox_wiki.is_symlink() and ox_wiki.read_text() == wiki_v1
+    assert any("custom pi notes" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/pi-prompts-notes.md"))
+    assert any("custom octet wiki" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/octet-prompts-wiki.md"))
+    assert [p.name for p in (home / ".claude").iterdir()] == ["CLAUDE.md"]
+
+    # Idempotent re-run: zero installs, updates, backups, warnings
+    snap_home = snapshot(home, skip_manifest=True)
+    out = bs(src, home, ah, "--update", "--no-wiki")
+    assert all(tok not in out for tok in ("INSTALL:", "LINK:", "UPDATE:", "BACKUP:", "WARN:")), out
+    assert "SKIP: OpenCode prompt" in out and "SKIP: Pi prompt" in out and "SKIP: Octet prompt" in out
+    assert snapshot(home, skip_manifest=True) == snap_home
+
+    # Octet O_NOFOLLOW symlink replacement + unmodified source upgrade + symlinked prompt dir guard
+    sentinel = case / "octet-prompt-sentinel.md"; sentinel.write_text("KEEP SENTINEL\n")
+    ox_notes.unlink(); os.symlink(sentinel, ox_notes)
+    out = bs(src, home, ah, "--no-wiki")
+    assert "replacing symlink with regular-file copy" in out
+    assert ox_notes.is_file() and not ox_notes.is_symlink() and ox_notes.read_text() == notes_v1
+    assert sentinel.read_text() == "KEEP SENTINEL\n"
+    notes_v2 = "---\ndescription: Take notes v2\n---\nBody notes v2\n"
+    (src / "prompts/notes.md").write_text(notes_v2)
+    bs(src, home, ah, "--update", "--no-wiki")
+    assert ox_notes.read_text() == notes_v2 and not ox_notes.is_symlink()
+    assert oc_notes.read_text() == notes_v2 and pi_notes.read_text() == notes_v2
+
+    # Missing ~/.octet/ (no early-return!) + auto-creating missing commands/ & prompts/ subdirs + dry-run zero writes
+    c2, s2, h2, a2 = new_case("prompts-no-octet")
+    (s2 / "prompts").mkdir(); (s2 / "prompts/notes.md").write_text(notes_v1)
+    (h2 / ".config/opencode").mkdir(parents=True); (h2 / ".pi/agent").mkdir(parents=True)
+    snap2 = snapshot(h2)
+    bs(s2, h2, a2, "--dry-run", "--no-wiki")
+    assert snapshot(h2) == snap2
+    bs(s2, h2, a2, "--no-wiki")
+    assert not (h2 / ".octet").exists()
+    assert (h2 / ".config/opencode/commands/notes.md").is_symlink()
+    assert (h2 / ".pi/agent/prompts/notes.md").is_symlink()
+    # Symlinked prompt subdir refused safely; prompt section root symlink refused fatally
+    ext_p = c2 / "ext-p"; ext_p.mkdir()
+    shutil.rmtree(h2 / ".pi/agent/prompts"); os.symlink(ext_p, h2 / ".pi/agent/prompts")
+    assert "not a real directory — skipped" in bs(s2, h2, a2, "--no-wiki") and not (ext_p / "notes.md").exists()
+    c3, s3, h3, a3 = new_case("prompts-secroot")
+    a3.mkdir(parents=True); (c3 / "ext").mkdir(); os.symlink(c3 / "ext", a3 / "prompts")
+    assert "prompts is a symlink" in bs(s3, h3, a3, expect_ok=False)
+    # Prune dropped prompt & uninstall managed prompts
+    (s2 / "prompts/notes.md").unlink()
+    assert "PRUNE: prompts/notes.md (unmodified)" in bs(s2, h2, a2, "--no-wiki") and not (a2 / "prompts/notes.md").exists()
+    (s2 / "prompts/wiki.md").write_text(wiki_v1); bs(s2, h2, a2, "--no-wiki")
+    assert "removed file prompts/wiki.md" in bs(s2, h2, a2, "--uninstall") and not (a2 / "prompts/wiki.md").exists()
+    ok("bootstrap prompts: manifest v2, OpenCode/Pi symlinks, Octet O_NOFOLLOW copies, identical/custom/--force/idempotent/dry-run/Firewall A/no-early-return")
+
+
 def test_project_init() -> None:
     case = TMP / "project-init"
     home, ah, proj = case / "home", case / "home/.agents", case / "my-app"
@@ -482,274 +577,448 @@ def test_wiki_lint() -> None:
     assert r_err.returncode == 1 and "Missing index file" in r_err.stdout
     ok("wiki-lint.py: dotted slugs, raw isolation, code-strip, all 12 warning checks, missing index error")
 
+SKILLS = REPO / "skills"
+MEDIA_PY = SKILLS / "video-analysis/scripts/media.py"
+TRANSCRIBE = SKILLS / "audio-analysis/scripts/transcribe"
+MEDIA_SKILLS = ("audio-analysis", "video-analysis", "take-notes")
+MP = [sys.executable, "-B", str(MEDIA_PY)]
 
-def test_media_notes() -> None:
-    mn_cmd = [sys.executable, "-B", str(REPO / "scripts/media-notes.py")]
-    for sub in ([], ["probe"], ["scenes"], ["fuse"], ["clips"]):
-        assert run(mn_cmd + sub + ["--help"]).returncode == 0
-    assert "15000" in run(mn_cmd + ["fuse", "--help"]).stdout
-    mn = TMP / "mn"; mn.mkdir()
 
-    # probe: vault detection, video+audio + sample frames, MP3 attached_pic cover art != video, silent video
-    vault = mn / "my-vault"; (vault / ".obsidian").mkdir(parents=True)
-    vmedia = vault / "Courses/lec.mp4"; vmedia.parent.mkdir(parents=True); vmedia.write_bytes(b"0" * 2048)
-    mp = mn / "mprobe"
-    write_exec(mp / "ffprobe", '#!/usr/bin/env bash\ncase "${@: -1}" in\n'
-               '*lec.mp4) echo \'{"format":{"duration":"125.4","size":"2097152"},"streams":[{"codec_type":"video","width":1280,"height":720,"disposition":{"attached_pic":0}},{"codec_type":"audio"}]}\' ;;\n'
+def score_lines(duration: float, cuts: dict[float, float] | None = None, base: float = 0.0) -> str:
+    """What ffmpeg's metadata=print emits at 2 fps: `base` on every frame, the given score at each cut time."""
+    cuts = cuts or {}
+    return "".join(f"frame:{i} pts:{i} pts_time:{i / 2:g}\nlavfi.scene_score={cuts.get(i / 2, base):.6f}\n" for i in range(int(duration * 2)))
+
+
+def mock_media_bin(d: Path, duration: float, scores: str = "", fail_ss: str = "") -> Path:
+    """Mock ffprobe + ffmpeg: probes report `duration`, the scoring pass prints `scores`, frame grabs write a JPEG
+    (failing at `-ss <fail_ss>`, or always for "all"), anything else writes its last argument. Calls land in ffmpeg.log."""
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "scores.txt").write_text(scores)
+    write_exec(d / "ffprobe", f"#!/usr/bin/env bash\necho '{{\"format\":{{\"duration\":\"{duration}\"}},\"streams\":[{{\"codec_type\":\"video\",\"width\":1280,\"height\":720}}]}}'\n")
+    write_exec(d / "ffmpeg", f'''#!/usr/bin/env bash
+args="$*"; printf '%s\\n' "$args" >> "{d}/ffmpeg.log"
+case "$args" in
+  *"-encoders"*) echo libx264 ;;
+  *"-frames:v"*)
+    [[ "{fail_ss}" == "all" || ( -n "{fail_ss}" && "$args" == *"-ss {fail_ss} "* ) ]] && exit 1
+    printf '\\xff\\xd8\\xff\\xd9' > "${{@: -1}}" ;;
+  *"gte(scene"*) cat "{d}/scores.txt" ;;
+  *) printf 'mockdata' > "${{@: -1}}" ;;
+esac
+''')
+    return d
+
+
+def with_bin(b: Path, **extra: str | None) -> dict[str, str]:
+    return clean_env(PATH=f"{b}:{os.environ['PATH']}", **extra)
+
+
+class ApiServer:
+    """Loopback OpenAI-compatible endpoint: records each request's Authorization header and JSON body."""
+
+    def __enter__(self) -> "ApiServer":
+        self.auth, self.bodies = [], []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                outer.auth.append(self.headers.get("Authorization"))
+                try: outer.bodies.append(json.loads(raw.decode("utf-8")))
+                except Exception: outer.bodies.append({})
+                if self.path.startswith("/redir/"):
+                    self.send_response(302); self.send_header("Location", "/ok/v1/chat/completions"); self.send_header("Content-Length", "0")
+                    self.end_headers(); return
+                if self.path.startswith("/http400/"):
+                    body = b'{"error":"video unsupported"}'
+                    self.send_response(400); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body)))
+                    self.end_headers(); self.wfile.write(body); return
+                routes = {
+                    "/ok/": ("application/json", json.dumps({"choices": [{"message": {"content": "ok-vid"}}]}).encode()),
+                    "/errnull/": ("application/json", json.dumps({"error": None, "choices": [{"message": {"content": "null-err-ok"}}]}).encode()),
+                    "/errreal/": ("application/json", json.dumps({"error": {"message": "bad req"}}).encode()),
+                    "/html/": ("text/html", b"<html>502</html>"),
+                    "/nullmsg/": ("application/json", json.dumps({"choices": [{"message": None}]}).encode()),
+                    "/reason/": ("application/json", json.dumps({"choices": [{"message": {"content": "", "reasoning_content": "thinking..."}}]}).encode()),
+                }
+                ctype, body = next((v for k, v in routes.items() if self.path.startswith(k)), ("text/plain", b""))
+                self.send_response(200); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.srv.shutdown(); self.srv.server_close()
+
+    def base(self, route: str = "ok") -> str:
+        return f"http://127.0.0.1:{self.port}/{route}/v1"
+
+
+def test_media_probe() -> None:
+    for sub in ([], ["probe"], ["scenes"], ["clip"], ["fuse"], ["analyze"]):
+        assert run(MP + sub + ["--help"]).returncode == 0
+    d = TMP / "probe"; vault = d / "my-vault"; (vault / ".obsidian").mkdir(parents=True)
+    lec = vault / "Courses/lec.mp4"; lec.parent.mkdir(); lec.write_bytes(b"0" * 2048)
+    for side in ("lec.srt", "lec.en.vtt", "lecture2.srt", "lec.txt"): (lec.parent / side).write_text("x")
+    b = d / "bin"
+    write_exec(b / "ffprobe", '#!/usr/bin/env bash\ncase "${@: -1}" in\n'
+               '*lec.mp4) echo \'{"format":{"duration":"125.4","size":"2097152"},"streams":[{"codec_type":"video","width":1280,"height":720,"disposition":{"attached_pic":0}},{"codec_type":"audio"},{"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng"}}]}\' ;;\n'
                '*pod.mp3) echo \'{"format":{"duration":"60.0","size":"1048576"},"streams":[{"codec_type":"video","width":500,"height":500,"disposition":{"attached_pic":1}},{"codec_type":"audio"}]}\' ;;\n'
-               '*silent.mp4) echo \'{"format":{"duration":"30.0","size":"524288"},"streams":[{"codec_type":"video","width":1920,"height":1080,"disposition":{"attached_pic":0}}]}\' ;;\n'
-               '*na.mp4) echo \'{"format":{"duration":"15.0","size":"N/A"},"streams":[{"codec_type":"video","width":640,"height":480,"disposition":{"attached_pic":0}}]}\' ;;\n'
-               'esac\n')
-    write_exec(mp / "ffmpeg", '#!/usr/bin/env bash\nprintf "\\xff\\xd8\\xff\\xd9" > "${@: -1}"\n')
-    env_p = clean_env(PATH=f"{mp}:{os.environ['PATH']}")
-    pr = run(mn_cmd + ["probe", str(vmedia), "--samples", "2", "--out", str(mn / "samples")], env=env_p, cwd=mn)
+               '*silent.mp4) echo \'{"format":{"duration":"3725.0","size":"524288"},"streams":[{"codec_type":"video","width":1920,"height":1080,"disposition":{"attached_pic":0}}]}\' ;;\n'
+               '*na.mp4) echo \'{"format":{"duration":"15.0","size":"N/A"},"streams":[{"codec_type":"video","width":640,"height":480}]}\' ;;\n'
+               '*nodur.mp4) echo \'{"format":{"duration":"N/A"},"streams":[]}\' ;;\n'
+               '*) echo "moov atom not found" >&2; exit 1 ;;\nesac\n')
+    write_exec(b / "ffmpeg", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{d}/ffmpeg.log"\nprintf "\\xff\\xd8\\xff\\xd9" > "${{@: -1}}"\n')
+    env = with_bin(b)
+    pr = run(MP + ["probe", str(lec), "--frames", "2", "--out", str(d / "samples")], env=env, cwd=d)
     assert pr.returncode == 0, pr.stderr
     pd = json.loads(pr.stdout)
-    assert pd["path"] == str(vmedia.resolve()) and pd["duration_hms"] == "00:02:05" and pd["size_mb"] == 2.0
+    assert pd["path"] == str(lec.resolve()) and pd["duration_seconds"] == 125.4 and pd["duration"] == "02:05" and pd["size_mb"] == 2.0
     assert pd["has_video"] is True and pd["has_audio"] is True and pd["resolution"] == "1280x720"
-    assert pd["obsidian_vault"] == str(vault.resolve()) and len(pd["sample_frames"]) == 2
-    assert all(Path(f).is_file() for f in pd["sample_frames"])
-    pod = mn / "pod.mp3"; pod.write_bytes(b"0" * 1024)
-    pd2 = json.loads(run(mn_cmd + ["probe", str(pod)], env=env_p, cwd=mn).stdout)
-    assert pd2["has_video"] is False and pd2["has_audio"] is True and pd2["resolution"] is None and pd2["obsidian_vault"] is None and pd2["sample_frames"] == []
-    sil = mn / "silent.mp4"; sil.write_bytes(b"0" * 1024)
-    pd3 = json.loads(run(mn_cmd + ["probe", str(sil)], env=env_p, cwd=mn).stdout)
-    assert pd3["has_video"] is True and pd3["has_audio"] is False and pd3["resolution"] == "1920x1080"
-    na_vid = mn / "na.mp4"; na_vid.write_bytes(b"0" * 524288)
-    r_na = run(mn_cmd + ["probe", str(na_vid)], env=env_p, cwd=mn)
-    assert r_na.returncode == 0, r_na.stderr
-    pd_na = json.loads(r_na.stdout)
-    assert pd_na["size_mb"] == 0.5 and pd_na["duration_seconds"] == 15.0
-    assert run(mn_cmd + ["probe", str(sil), "--samples", "-1"], env=env_p, cwd=mn).returncode != 0
+    assert pd["obsidian_vault"] == str(vault.resolve())
+    assert pd["subtitles"] == {"sidecar": [str(lec.parent / "lec.en.vtt"), str(lec.parent / "lec.srt")], "embedded": ["eng:subrip"]}
+    assert [f["time"] for f in pd["sample_frames"]] == ["00:31", "01:34"] and all(Path(f["path"]).is_file() for f in pd["sample_frames"])
+    assert "scale=-2:'min(720,ih)'" in (d / "ffmpeg.log").read_text()
+    # MP3 cover art is not video; no vault outside one; hours render as H:MM:SS; unknown size falls back to stat
+    pod = d / "pod.mp3"; pod.write_bytes(b"0" * 1024)
+    pd2 = json.loads(run(MP + ["probe", str(pod)], env=env, cwd=d).stdout)
+    assert pd2["has_video"] is False and pd2["has_audio"] is True and pd2["resolution"] is None
+    assert pd2["obsidian_vault"] is None and pd2["sample_frames"] == [] and pd2["subtitles"] == {"sidecar": [], "embedded": []}
+    sil = d / "silent.mp4"; sil.write_bytes(b"0" * 1024)
+    pd3 = json.loads(run(MP + ["probe", str(sil)], env=env, cwd=d).stdout)
+    assert pd3["has_video"] is True and pd3["has_audio"] is False and pd3["resolution"] == "1920x1080" and pd3["duration"] == "1:02:05"
+    na = d / "na.mp4"; na.write_bytes(b"0" * 524288)
+    pd4 = json.loads(run(MP + ["probe", str(na)], env=env, cwd=d).stdout)
+    assert pd4["size_mb"] == 0.5 and pd4["duration_seconds"] == 15.0
+    # --out alone still drives vault detection (a note folder that does not exist yet, inside the vault)
+    pd5 = json.loads(run(MP + ["probe", str(pod), "--out", str(vault / "Notes/pod-notes/.work/probe")], env=env, cwd=d).stdout)
+    assert pd5["obsidian_vault"] == str(vault.resolve())
+    for name, args, tok in (("silent.mp4", ["--frames", "-1"], "--frames"), ("silent.mp4", ["--frames", "2"], "--out"),
+                            ("nodur.mp4", [], "duration"), ("bad.mp4", [], "moov atom not found"), ("missing.mp4", [], "not found")):
+        if name != "missing.mp4": (d / name).write_bytes(b"0")
+        r = run(MP + ["probe", str(d / name), *args], env=env, cwd=d)
+        assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (name, r.stderr)
+    ok("media.py probe: streams, attached_pic, subtitles (sidecar + embedded), Obsidian vault, sample frames, clean errors")
 
-    # fuse: SRT/VTT/JSON, optional --scenes (audio-only/talking-head), metadata + legacy lecture keys
-    (mn / "t.srt").write_text("1\n00:00:02,000 --> 00:00:10,000\nWelcome.\n\n2\n00:00:55,000 --> 00:01:10,000\nTransition.\n\n3\n00:01:15,000 --> 00:01:40,000\nProof.\n")
-    (mn / "t.vtt").write_text("WEBVTT\n\n00:02.000 --> 00:10.000\nVTT welcome.\n")
-    (mn / "t.json").write_text(json.dumps({"segments": [{"start": 75.0, "end": 100.0, "text": "JSON proof"}]}))
-    (mn / "scenes.json").write_text(json.dumps({"video": "/no/vid.mp4", "duration_seconds": 180.0, "scenes": [
-        {"scene_id": 1, "start_seconds": 0.0, "end_seconds": 65.0, "midpoint_seconds": 32.5, "keyframe": "keyframes/f1.jpg"},
-        {"scene_id": 2, "start_seconds": 65.0, "end_seconds": 120.0, "midpoint_seconds": 92.5, "keyframe": "keyframes/f2.jpg"},
-    ]}))
-    (mn / "segs.json").write_text(json.dumps({"lecture": {"title": "Calc"}, "sections": [
-        {"section_id": 1, "title": "Intro", "start_seconds": 0, "end_seconds": 60},
-        {"section_id": 2, "title": "Proof", "start_seconds": 60, "end_seconds": 120},
-        {"section_id": 3, "title": "QA", "start_seconds": 125, "end_seconds": 170},
-    ]}))
-    (mn / "segs-meta.json").write_text(json.dumps({"metadata": {"title": "Pod", "genre": "podcast-notes"}, "sections": [
-        {"section_id": 1, "title": "Opening", "start_seconds": 0, "end_seconds": 60},
-    ]}))
-    for ext in ("srt", "vtt", "json"):
-        assert run(mn_cmd + ["fuse", "--transcript", str(mn / f"t.{ext}"), "--scenes", str(mn / "scenes.json"),
-                             "--segments", str(mn / "segs.json"), "--out", str(mn / f"f-{ext}.json")]).returncode == 0
-    fd_srt = json.loads((mn / "f-srt.json").read_text())
-    s1, s2, s3 = fd_srt["segments"]
-    assert fd_srt["metadata"] == {"title": "Calc"}
-    assert s1["has_visual"] and os.path.isabs(s1["keyframe"]) and "Transition." in s2["transcript_excerpt"] and not s3["has_visual"]
-    assert "VTT welcome." in json.loads((mn / "f-vtt.json").read_text())["segments"][0]["transcript_excerpt"]
-    assert "JSON proof" in json.loads((mn / "f-json.json").read_text())["segments"][1]["transcript_excerpt"]
-    assert run(mn_cmd + ["fuse", "--transcript", str(mn / "t.srt"), "--segments", str(mn / "segs-meta.json"),
-                         "--out", str(mn / "f-audio.json")]).returncode == 0
-    fa = json.loads((mn / "f-audio.json").read_text())
-    assert fa["metadata"]["title"] == "Pod" and not fa["segments"][0]["has_visual"] and fa["segments"][0]["scene"] is None
-    assert "Welcome." in fa["segments"][0]["transcript_excerpt"]
 
-    dummy = mn / "dummy.mp4"; dummy.write_bytes(b"")
-    (mn / "bad.json").write_text('{"sections":[{"section_id":1,"start_seconds":30,"end_seconds":10}]}')
-    for bad_args, tok in (
-        (["scenes", str(dummy), "--out", str(mn / "b1"), "--max-frames", "0"], "--max-frames"),
-        (["clips", str(dummy), "--segments", str(mn / "f-srt.json"), "--out", str(mn / "b2"), "--max-mb", "0"], "--max-mb"),
-        (["fuse", "--transcript", str(mn / "t.srt"), "--segments", str(mn / "bad.json"), "--out", str(mn / "b3")], "invalid time range"),
-    ):
-        r = run(mn_cmd + bad_args); assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr
+def run_scenes(name: str, duration: float, scores: str, *args: str, fail_ss: str = "") -> tuple[subprocess.CompletedProcess[str], dict | None, Path]:
+    d = TMP / "scenes" / name
+    b = mock_media_bin(d / "bin", duration, scores, fail_ss)
+    vid = d / "v.mp4"; vid.write_bytes(b"0")
+    r = run(MP + ["scenes", str(vid), "--out", str(d / "out dir"), *args], env=with_bin(b))
+    sj = d / "out dir/scenes.json"
+    return r, (json.loads(sj.read_text()) if sj.is_file() else None), d
 
-    # Mock ffmpeg: 1-pass downscaled scenes runs ONCE; all keyframes fail -> non-zero; scene-detect fail; clips -avoid_negative_ts + last_ok guard
-    m_one = mn / "m_one"; pass_log = mn / "passes.log"
-    write_exec(m_one / "ffprobe", "#!/usr/bin/env bash\necho 3600.0\n")
-    write_exec(m_one / "ffmpeg", f'#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == "-frames:v" ]] && {{ printf "JPG" > "${{@: -1}}"; exit 0; }}; done\necho pass >> "{pass_log}"\nfor i in $(seq 1 15); do echo "frame:$i pts:$i pts_time:$((i*200))"; echo "lavfi.scene_score=0.45"; done\n')
-    r = run(mn_cmd + ["scenes", str(dummy), "--out", str(mn / "sc_one"), "--max-frames", "20", "--threshold", "0.50"],
-            env=clean_env(PATH=f"{m_one}:{os.environ['PATH']}"))
-    assert r.returncode == 0 and len(pass_log.read_text().splitlines()) == 1, (r.stderr, pass_log.read_text())
-    sc_one = json.loads((mn / "sc_one/scenes.json").read_text())
-    assert sc_one["threshold_used"] == 0.45 and len(sc_one["scenes"]) >= 12
 
-    # High-cut 3600s video (150 cuts, --max-frames 120): never drop tail; raising threshold updates best
-    m_hi = mn / "m_hi"
-    write_exec(m_hi / "ffprobe", "#!/usr/bin/env bash\necho 3600.0\n")
-    write_exec(m_hi / "ffmpeg", '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == "-frames:v" ]] && { printf "JPG" > "${@: -1}"; exit 0; }; done\nfor i in $(seq 1 150); do echo "frame:$i pts:$i pts_time:$((i*23))"; echo "lavfi.scene_score=0.90"; done\n')
-    r = run(mn_cmd + ["scenes", str(dummy), "--out", str(mn / "sc_hi"), "--max-frames", "120", "--threshold", "0.30"],
-            env=clean_env(PATH=f"{m_hi}:{os.environ['PATH']}"))
+def test_media_scenes() -> None:
+    starts = lambda doc: [s["start_seconds"] for s in doc["scenes"]]
+    kf_log = lambda d: [ln for ln in (d / "bin/ffmpeg.log").read_text().splitlines() if "-frames:v" in ln]
+
+    # Text-only slide changes move ~3% of the picture and builds under 1%: all found, in one scoring pass, on a static baseline
+    (TMP / "scenes/slides/out dir/keyframes").mkdir(parents=True); (TMP / "scenes/slides/out dir/keyframes/frame_999.jpg").write_text("stale")
+    r, doc, d = run_scenes("slides", 600, score_lines(600, {60: 0.03, 150: 0.03, 200: 0.006, 300: 0.03, 480: 0.03}))
     assert r.returncode == 0, r.stderr
-    sc_hi = json.loads((mn / "sc_hi/scenes.json").read_text())
-    assert len(sc_hi["scenes"]) == 120 and sc_hi["scenes"][0]["start_seconds"] == 0.0 and sc_hi["scenes"][-1]["end_seconds"] == 3600.0
+    assert starts(doc) == [0, 60, 150, 200, 300, 480] and [s["cut_score"] for s in doc["scenes"]] == [None, 0.03, 0.03, 0.006, 0.03, 0.03]
+    assert [s["keyframe_seconds"] for s in doc["scenes"]] == [58, 148, 198, 298, 478, 598]  # 2 s before each change: builds are complete
+    assert [s["end_time"] for s in doc["scenes"]] == ["01:00", "02:30", "03:20", "05:00", "08:00", "10:00"]
+    assert (doc["threshold"], doc["min_interval"], doc["max_gap"], doc["duration_seconds"]) == (0.003, 5.0, 50.0, 600.0)
+    log = (d / "bin/ffmpeg.log").read_text()
+    assert log.count("gte(scene") == 1 and "-ss 58.000 " in log and "scale=-2:'min(1080,ih)'" in log and "-q:v 2" in log
+    kdir = d / "out dir/keyframes"
+    assert sorted(p.name for p in kdir.iterdir()) == [f"frame_{i:03d}.jpg" for i in range(1, 7)]  # stale frame_999 removed
+    assert all(s["keyframe"] == str(kdir / f"frame_{s['scene_id']:03d}.jpg") for s in doc["scenes"])
+    assert r.stdout.strip() == str(d / "out dir/scenes.json") and "scenes: 6 (cuts: 5, periodic: 0), keyframes failed: 0" in r.stderr
 
-    m_raise = mn / "m_raise"
-    write_exec(m_raise / "ffprobe", "#!/usr/bin/env bash\necho 3600.0\n")
-    write_exec(m_raise / "ffmpeg", '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == "-frames:v" ]] && { printf "JPG" > "${@: -1}"; exit 0; }; done\nfor i in $(seq 1 150); do echo "frame:$i pts:$i pts_time:$((i*23))"; if (( i % 2 == 0 )); then echo "lavfi.scene_score=0.50"; else echo "lavfi.scene_score=0.32"; fi; done\n')
-    r = run(mn_cmd + ["scenes", str(dummy), "--out", str(mn / "sc_raise"), "--max-frames", "120", "--threshold", "0.30"],
-            env=clean_env(PATH=f"{m_raise}:{os.environ['PATH']}"))
+    # Moving footage: bursts up to 6x the local motion level are not cuts, a real cut is; a busy picture gets periodic frames
+    r, doc, _ = run_scenes("motion", 600, score_lines(600, {100: 0.05, 250: 0.09, 400: 0.12, 300: 0.4}, base=0.02))
+    assert r.returncode == 0 and [s["start_seconds"] for s in doc["scenes"] if s["cut_score"]] == [300]
+    assert starts(doc) == [i * 50 for i in range(12)] and doc["max_gap"] == 50.0
+
+    # Budget: too many cuts widen the spacing instead of dropping the tail; the strongest change in each neighbourhood wins
+    r, doc, _ = run_scenes("budget", 3600, score_lines(3600, {i * 23: 0.9 for i in range(1, 151)}), "--max-frames", "120")
+    assert r.returncode == 0 and len(doc["scenes"]) == 76 and doc["min_interval"] == 23.84
+    assert doc["scenes"][0]["start_seconds"] == 0 and doc["scenes"][-1]["end_seconds"] == 3600
+    weak = {t: 0.01 for t in (60, 80, 120, 140, 230, 270, 380, 420, 530, 570)}
+    r, doc, _ = run_scenes("strongest", 600, score_lines(600, {**weak, 100: 0.9, 250: 0.9, 400: 0.9, 550: 0.9}), "--max-frames", "5")
+    assert r.returncode == 0 and starts(doc) == [0, 100, 250, 400, 550] and doc["min_interval"] == 46.57
+
+    # Static picture: one scene, no blind periodic frames; --max-gap forces a cadence; gradual change is sampled automatically
+    r, doc, _ = run_scenes("static", 40, score_lines(40))
+    assert r.returncode == 0 and starts(doc) == [0] and doc["scenes"][0]["keyframe_seconds"] == 38
+    r, doc, _ = run_scenes("forced", 40, score_lines(40), "--max-gap", "10")
+    assert starts(doc) == [0, 10, 20, 30] and [s["keyframe_seconds"] for s in doc["scenes"]] == [8, 18, 28, 38]
+    r, doc, _ = run_scenes("gradual", 240, score_lines(240, base=0.001))
+    assert starts(doc) == [i * 30 for i in range(8)] and not any(s["cut_score"] for s in doc["scenes"])
+    r, doc, _ = run_scenes("capped", 240, score_lines(240, base=0.001), "--max-frames", "3")
+    assert len(doc["scenes"]) == 3 and doc["scenes"][-1]["end_seconds"] == 240
+
+    # A failed end-of-scene grab falls back to the midpoint; when every grab fails the run fails and records null keyframes
+    r, doc, d = run_scenes("fallback", 10, score_lines(10), fail_ss="8.000")
+    assert r.returncode == 0 and doc["scenes"][0]["keyframe"] and [("-ss 8.000 " in ln, "-ss 5.000 " in ln) for ln in kf_log(d)] == [(True, False), (False, True)]
+    r, doc, _ = run_scenes("allfail", 10, score_lines(10), fail_ss="all")
+    assert r.returncode != 0 and "all keyframe extractions failed" in r.stderr and doc["scenes"][0]["keyframe"] is None
+    r, doc, _ = run_scenes("noframes", 10, "")
+    assert r.returncode != 0 and "no video frames decoded" in r.stderr and doc is None
+    r, doc, _ = run_scenes("short-container", 100, score_lines(150, {120: 0.03}))  # the container reports less than the stream holds
+    assert r.returncode == 0 and starts(doc) == [0, 120] and doc["scenes"][-1]["end_seconds"] == doc["duration_seconds"] == 150.0
+    b = mock_media_bin(TMP / "scenes/audio/bin", 60)
+    write_exec(b / "ffprobe", "#!/usr/bin/env bash\necho '{\"format\":{\"duration\":\"60\"},\"streams\":[{\"codec_type\":\"audio\"}]}'\n")
+    pod = TMP / "scenes/audio/pod.mp3"; pod.write_bytes(b"0")
+    r = run(MP + ["scenes", str(pod), "--out", str(TMP / "scenes/audio/out")], env=with_bin(b))
+    assert r.returncode != 0 and "no video stream" in r.stderr and not (b / "ffmpeg.log").exists()
+
+    for args, tok in ((["--max-frames", "0"], "--max-frames"), (["--min-interval", "0"], "--min-interval"), (["--threshold", "0"], "--threshold"),
+                      (["--threshold", "1"], "--threshold"), (["--max-gap", "0"], "--max-gap"), (["--height", "-1"], "--height")):
+        r, _, _ = run_scenes("invalid", 10, score_lines(10), *args)
+        assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
+    b = TMP / "scenes/scorefail/bin"; mock_media_bin(b, 10)
+    write_exec(b / "ffmpeg", '#!/usr/bin/env bash\n[[ "$1" == "-hide_banner" ]] || { echo NO_HIDE >&2; exit 2; }\nprintf "%0.sX" {1..400} >&2; printf "\\nTAIL_ERR\\n" >&2; exit 1\n')
+    vid = TMP / "scenes/scorefail/v.mp4"; vid.write_bytes(b"0")
+    r = run(MP + ["scenes", str(vid), "--out", str(TMP / "scenes/scorefail/out")], env=with_bin(b))
+    assert r.returncode != 0 and "TAIL_ERR" in r.stderr and "NO_HIDE" not in r.stderr and "Traceback" not in r.stderr
+    ok("media.py scenes: low-contrast cuts, motion-relative noise floor, spacing budget, activity-gated cadence, end-of-scene keyframes, failures")
+
+
+def test_media_clip() -> None:
+    d = TMP / "clip"; b = mock_media_bin(d / "bin", 600)
+    vid = d / "v.mp4"; vid.write_bytes(b"0")
+    r = run(MP + ["clip", str(vid), "--start", "1:10", "--end", "0:02:40.5", "--out", str(d / "out/part one.mp4")], env=with_bin(b))
+    assert r.returncode == 0 and r.stdout.strip() == str(d / "out/part one.mp4") and "stream copy" in r.stderr and "01:10-02:40" in r.stderr
+    log = (b / "ffmpeg.log").read_text()
+    assert "-ss 70.000 -to 160.500 -i" in log and "-c copy -avoid_negative_ts make_zero" in log and "-encoders" not in log
+    # Oversize stream copy -> re-encode ladder; nothing fits -> clean failure, no leftover file
+    write_exec(b / "ffmpeg", f'#!/usr/bin/env bash\nargs="$*"; printf "%s\\n" "$args" >> "{b}/ffmpeg.log"\n'
+               '[[ "$args" == *"-encoders"* ]] && { echo libx264; exit 0; }\n'
+               'if [[ "$args" == *"-c copy"* || "$args" == *"min(720,"* ]]; then head -c 4096 /dev/zero > "${@: -1}"; else printf small > "${@: -1}"; fi\n')
+    r = run(MP + ["clip", str(vid), "--start", "0", "--end", "30", "--out", str(d / "re.mp4"), "--max-mb", "0.002"], env=with_bin(b))
+    assert r.returncode == 0 and "re-encoded" in r.stderr and (d / "re.mp4").read_bytes() == b"small"
+    log = (b / "ffmpeg.log").read_text()
+    assert "scale=-2:'min(720,trunc(ih/2)*2)'" in log and "fps=0.5,scale=-2:'min(640,trunc(ih/2)*2)'" in log and "-c:v libx264 -crf 28" in log
+    write_exec(b / "ffmpeg", '#!/usr/bin/env bash\n[[ "$*" == *"-encoders"* ]] && { echo libx264; exit 0; }\nhead -c 4096 /dev/zero > "${@: -1}"; echo "mock encode err" >&2; exit 1\n')
+    r = run(MP + ["clip", str(vid), "--start", "0", "--end", "2", "--out", str(d / "bad.mp4"), "--max-mb", "0.001"], env=with_bin(b))
+    assert r.returncode != 0 and "cannot fit 00:00-00:02 into 0.001 MB" in r.stderr and "mock encode err" in r.stderr and not (d / "bad.mp4").exists()
+    for args, tok in ((["--start", "30", "--end", "10"], "--end must be after --start"), (["--start", "0", "--end", "5", "--max-mb", "0"], "--max-mb"),
+                      (["--start", "abc", "--end", "5"], "invalid seconds value"), (["--start", "-5", "--end", "5"], "invalid seconds value")):
+        r = run(MP + ["clip", str(vid), "--out", str(d / "x.mp4"), *args], env=with_bin(b))
+        assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (args, r.stderr)
+
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):  # real ffmpeg: two small on-screen changes (5% and 8% of the picture)
+        tiny = d / "tiny.mp4"
+        boxes = "drawbox=x=20:y=20:w=120:h=30:color=black:t=fill:enable='gte(t,4)',drawbox=x=20:y=80:w=200:h=30:color=black:t=fill:enable='gte(t,8)'"
+        mk = run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=white:s=320x240:d=12:r=10", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                  "-vf", boxes, "-t", "12", "-c:v", "mpeg4", "-c:a", "aac", str(tiny)])
+        assert mk.returncode == 0, mk.stderr
+        rp = json.loads(run(MP + ["probe", str(tiny), "--frames", "2", "--out", str(d / "real/probe")], cwd=d).stdout)
+        assert rp["has_video"] and rp["has_audio"] and rp["resolution"] == "320x240" and len(rp["sample_frames"]) == 2
+        r = run(MP + ["scenes", str(tiny), "--out", str(d / "real"), "--min-interval", "2"])
+        assert r.returncode == 0, r.stderr
+        real = json.loads((d / "real/scenes.json").read_text())["scenes"]
+        assert [round(s["start_seconds"]) for s in real] == [0, 4, 8] and all(Path(s["keyframe"]).stat().st_size > 0 for s in real)
+        r = run(MP + ["clip", str(tiny), "--start", "0", "--end", "2", "--out", str(d / "real/clip.mp4")])
+        assert r.returncode == 0 and (d / "real/clip.mp4").stat().st_size > 0, r.stderr
+    ok("media.py clip: time parsing, stream copy, re-encode ladder, clean failure; real-ffmpeg probe/scenes/clip smoke")
+
+
+def test_media_fuse() -> None:
+    d = TMP / "fuse"; d.mkdir()
+    (d / "t.srt").write_text("1\n00:00:02,000 --> 00:00:10,000\nWelcome <i>everyone</i>.\n\n2\n00:00:55,000 --> 00:01:06,000\n{\\an8}Transition now.\n\n"
+                             "3\n00:01:15,000 --> 00:01:40,000\nThe proof is\nby induction.\n\n4\n00:02:10,000 --> 00:02:50,000\nAny questions?\n")
+    (d / "scenes.json").write_text(json.dumps({"video": "/media/lec.mp4", "duration_seconds": 180.0, "scenes": [
+        {"scene_id": 1, "start_seconds": 0.0, "end_seconds": 65.0, "keyframe": "keyframes/frame_001.jpg"},
+        {"scene_id": 2, "start_seconds": 65.0, "end_seconds": 120.0, "keyframe": str(d / "keyframes/frame_002.jpg")},
+        {"scene_id": 3, "start_seconds": 120.0, "end_seconds": 180.0, "keyframe": None},
+    ]}))
+    outline = {"title": "Induction", "speakers": ["Prof"], "tags": ["logic"], "sections": [
+        {"title": "Intro", "summary": "Opening.", "quotes": ["welcome, EVERYONE"], "id": 99, "end": 1},
+        {"title": "Proof", "start": "01:07", "quotes": [{"text": "The proof is by induction", "speaker": "Prof"}], "difficulty": "hard"},
+        {"title": "Q&A", "start": 125},
+    ]}
+    (d / "outline.json").write_text(json.dumps(outline))
+    (d / "sections").mkdir(); (d / "sections/09.json").write_text("stale"); (d / "sections/notes.txt").write_text("keep")
+    fuse = lambda *a: run(MP + ["fuse", *a])
+    r = fuse("--outline", str(d / "outline.json"), "--transcript", str(d / "t.srt"), "--scenes", str(d / "scenes.json"), "--out", str(d / "sections"))
     assert r.returncode == 0, r.stderr
-    sc_raise = json.loads((mn / "sc_raise/scenes.json").read_text())
-    assert sc_raise["threshold_used"] == 0.35 and len(sc_raise["scenes"]) == 76 and sc_raise["scenes"][-1]["end_seconds"] == 3600.0
+    assert sorted(p.name for p in (d / "sections").iterdir()) == ["01.json", "02.json", "03.json", "index.json", "notes.txt"]
+    s1, s2, s3 = (json.loads((d / f"sections/0{i}.json").read_text()) for i in (1, 2, 3))
+    # Sections tile the recording: each ends where the next starts; computed fields win over stray outline keys
+    assert [(s["id"], s["start"], s["end"], s["start_time"], s["end_time"]) for s in (s1, s2, s3)] == [
+        (1, 0.0, 67.0, "00:00", "01:07"), (2, 67.0, 125.0, "01:07", "02:05"), (3, 125.0, 180.0, "02:05", "03:00")]
+    assert s1["summary"] == "Opening." and s2["difficulty"] == "hard"
+    # Quotes are verified against the section's own words (case, punctuation, line breaks ignored) and get their timestamp
+    assert s1["quotes"] == [{"text": "welcome, EVERYONE", "time": "00:02"}]
+    assert s2["quotes"] == [{"text": "The proof is by induction", "speaker": "Prof", "time": "01:15"}] and s3["quotes"] == []
+    # Timeline: scene 2's 2 s sliver stays out of section 1; section 2 inherits it as a continued scene; failed keyframes are skipped
+    assert s1["timeline"] == [{"time": "00:00", "start": 0.0, "end": 67.0, "keyframe": str(d / "keyframes/frame_001.jpg"), "continued": False,
+                               "lines": ["[00:02] Welcome everyone.", "[00:55] Transition now."]}]
+    assert s2["timeline"] == [{"time": "01:07", "start": 67.0, "end": 125.0, "keyframe": str(d / "keyframes/frame_002.jpg"), "continued": True,
+                               "lines": ["[01:15] The proof is by induction."]}]
+    assert s3["timeline"] == [{"time": "02:05", "start": 125.0, "end": 180.0, "keyframe": None, "continued": False, "lines": ["[02:10] Any questions?"]}]
+    idx = json.loads((d / "sections/index.json").read_text())
+    assert (idx["title"], idx["speakers"], idx["tags"], idx["media"], idx["duration_seconds"]) == ("Induction", ["Prof"], ["logic"], "/media/lec.mp4", 180.0)
+    assert [(s["id"], s["title"], s["frames"], s["lines"], Path(s["file"]).name) for s in idx["sections"]] == [
+        (1, "Intro", 1, 2, "01.json"), (2, "Proof", 1, 1, "02.json"), (3, "Q&A", 0, 1, "03.json")]
+    assert r.stdout.splitlines() == ["01.json  00:00-01:07  frames=1  lines=2  Intro", "02.json  01:07-02:05  frames=1  lines=1  Proof",
+                                     "03.json  02:05-03:00  frames=0  lines=1  Q&A"]
 
-    # 40s static periodic fallback with default --min-interval 5 produces 8 scenes (never collapses into 1)
-    m_st = mn / "m_st"
-    write_exec(m_st / "ffprobe", "#!/usr/bin/env bash\necho 40.0\n")
-    write_exec(m_st / "ffmpeg", '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == "-frames:v" ]] && { printf "JPG" > "${@: -1}"; exit 0; }; done\nexit 0\n')
-    r = run(mn_cmd + ["scenes", str(dummy), "--out", str(mn / "sc_static"), "--min-interval", "5", "--max-frames", "120"],
-            env=clean_env(PATH=f"{m_st}:{os.environ['PATH']}"))
+    # Several scenes inside one section become consecutive spans, each with the lines spoken over it
+    (d / "one.json").write_text(json.dumps([{"title": "All"}]))
+    r = fuse("--outline", str(d / "one.json"), "--transcript", str(d / "t.srt"), "--scenes", str(d / "scenes.json"), "--out", str(d / "one"))
+    tl = json.loads((d / "one/01.json").read_text())["timeline"]
+    assert [(sp["start"], sp["end"], Path(sp["keyframe"]).name, len(sp["lines"])) for sp in tl] == [(0.0, 65.0, "frame_001.jpg", 2), (65.0, 180.0, "frame_002.jpg", 2)]
+
+    # Audio-only (no scenes), silent (no transcript), and the other transcript formats
+    r = fuse("--outline", str(d / "outline.json"), "--transcript", str(d / "t.srt"), "--out", str(d / "audio"))
     assert r.returncode == 0, r.stderr
-    sc_st = json.loads((mn / "sc_static/scenes.json").read_text())
-    assert sc_st["threshold_used"] is None and len(sc_st["scenes"]) == 8 and sc_st["scenes"][-1]["end_seconds"] == 40.0
+    a_idx = json.loads((d / "audio/index.json").read_text())
+    assert a_idx["media"] is None and a_idx["duration_seconds"] == 170.0 and [s["frames"] for s in a_idx["sections"]] == [0, 0, 0]
+    (d / "silent.json").write_text(json.dumps({"sections": [{"title": "Board 1"}, {"title": "Board 2", "start": "1:05"}]}))
+    r = fuse("--outline", str(d / "silent.json"), "--scenes", str(d / "scenes.json"), "--out", str(d / "silent"))
+    assert r.returncode == 0 and "Warning" not in r.stderr, r.stderr
+    assert [(s["frames"], s["lines"]) for s in json.loads((d / "silent/index.json").read_text())["sections"]] == [(1, 0), (1, 0)]
+    (d / "yt.vtt").write_text("WEBVTT\nKind: captions\n\n00:00:01.000 --> 00:00:03.000 align:start position:0%\nhello<00:00:01.500><c> world</c>\n\n"
+                              "00:00:03.000 --> 00:00:03.010 align:start position:0%\nhello world\n\n"
+                              "00:00:03.010 --> 00:00:05.000 align:start position:0%\nhello world\nthis<00:00:03.500><c> is</c><00:00:04.000><c> new</c>\n")
+    (d / "fw.json").write_text(json.dumps({"segments": [{"start": 1.0, "end": 3.0, "text": " JSON one "}, {"start": 4.0, "end": 5.0, "text": ""}]}))
+    (d / "cpp.json").write_text(json.dumps({"transcription": [{"timestamps": {"from": "00:00:02,000", "to": "00:00:04,000"}, "offsets": {"from": 2000, "to": 4000}, "text": " cpp one"}]}))
+    for name, want in (("yt.vtt", ["[00:01] hello world", "[00:03] this is new"]), ("fw.json", ["[00:01] JSON one"]), ("cpp.json", ["[00:02] cpp one"])):
+        r = fuse("--outline", str(d / "one.json"), "--transcript", str(d / name), "--out", str(d / f"fmt-{name}"))
+        assert r.returncode == 0, (name, r.stderr)
+        assert json.loads((d / f"fmt-{name}/01.json").read_text())["timeline"][0]["lines"] == want, name
 
-    m1 = mn / "m1"; write_exec(m1 / "ffprobe", "#!/usr/bin/env bash\necho 10.0\n")
-    write_exec(m1 / "ffmpeg", '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == "-frames:v" ]] && exit 1; done\necho "frame:0 pts:0 pts_time:0.0"\necho "lavfi.scene_score=0.9"\n')
-    r = run(mn_cmd + ["scenes", str(dummy), "--out", str(mn / "sc_f1"), "--max-frames", "2"], env=clean_env(PATH=f"{m1}:{os.environ['PATH']}"))
-    assert r.returncode != 0 and "all keyframe extractions failed" in r.stderr
+    # Rejected outlines and quotes: every problem is named, nothing is written, no tracebacks
+    def bad(doc: object, *tokens: str, transcript: str | None = "t.srt", scenes: str | None = "scenes.json") -> None:
+        (d / "bad.json").write_text(doc if isinstance(doc, str) else json.dumps(doc))
+        args = ["--outline", str(d / "bad.json"), "--out", str(d / "bad-out")]
+        if transcript: args += ["--transcript", str(d / transcript)]
+        if scenes: args += ["--scenes", str(d / scenes)]
+        res = fuse(*args)
+        assert res.returncode != 0 and "Traceback" not in res.stderr and all(t in res.stderr for t in tokens), (tokens, res.stderr)
+        assert not list((d / "bad-out").glob("[0-9]*.json"))
 
-    m2 = mn / "m2"; write_exec(m2 / "ffprobe", "#!/usr/bin/env bash\necho 10.0\n")
-    write_exec(m2 / "ffmpeg", '#!/usr/bin/env bash\n[[ "$1" == "-hide_banner" ]] || { echo NO_HIDE >&2; exit 2; }\nprintf "%0.sX" {1..400} >&2; printf "\\nTAIL_ERR\\n" >&2; exit 1\n')
-    r = run(mn_cmd + ["scenes", str(dummy), "--out", str(mn / "sc_f2"), "--max-frames", "2"], env=clean_env(PATH=f"{m2}:{os.environ['PATH']}"))
-    assert r.returncode != 0 and "TAIL_ERR" in r.stderr and "NO_HIDE" not in r.stderr
-
-    m3 = mn / "m3"; clip_args_log = mn / "clip_args.log"
-    write_exec(m3 / "ffmpeg", f'#!/usr/bin/env bash\n[[ "${{2:-}}" == "-encoders" ]] && {{ echo libx264; exit 0; }}\nprintf "%s\\n" "$*" >> "{clip_args_log}"\ndd if=/dev/zero of="${{@: -1}}" bs=1024 count=4 2>/dev/null; exit 1\n')
-    cf = mn / "cf.json"; cf.write_text('{"segments":[{"segment_id":1,"has_visual":true,"section":{"start_seconds":0,"end_seconds":2}}]}')
-    assert run(mn_cmd + ["clips", str(dummy), "--segments", str(cf), "--out", str(mn / "co"), "--max-mb", "0.001"],
-               env=clean_env(PATH=f"{m3}:{os.environ['PATH']}")).returncode == 0
-    seg = json.loads(cf.read_text())["segments"][0]
-    assert seg["clip_status"] == "error" and seg["clip_path"] is None and not list((mn / "co").iterdir())
-    assert "-avoid_negative_ts make_zero" in clip_args_log.read_text()
-    assert "scale=-2:'min(720,trunc(ih/2)*2)'" in clip_args_log.read_text()
-
-    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
-        tiny = mn / "tiny.mp4"
-        run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=navy:s=160x120:d=2",
-             "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "2", "-c:v", "mpeg4", "-c:a", "aac", str(tiny)])
-        rp = json.loads(run(mn_cmd + ["probe", str(tiny), "--samples", "2", "--out", str(mn / "real_s")], cwd=mn).stdout)
-        assert rp["has_video"] and rp["has_audio"] and rp["resolution"] == "160x120" and len(rp["sample_frames"]) == 2
-        assert run(mn_cmd + ["scenes", str(tiny), "--out", str(mn / "sc_real"), "--max-frames", "4"]).returncode == 0
-        (mn / "ts.json").write_text('{"sections":[{"section_id":1,"title":"P1","start_seconds":0,"end_seconds":2}]}')
-        assert run(mn_cmd + ["fuse", "--transcript", str(mn / "t.srt"), "--scenes", str(mn / "sc_real/scenes.json"),
-                             "--segments", str(mn / "ts.json"), "--out", str(mn / "tf.json"), "--no-refine"]).returncode == 0
-        assert run(mn_cmd + ["clips", str(tiny), "--segments", str(mn / "tf.json"), "--out", str(mn / "cr"), "--max-mb", "10"]).returncode == 0
-        sg = json.loads((mn / "tf.json").read_text())["segments"][0]
-        assert sg["clip_status"] in ("ok", "re_encoded") and Path(sg["clip_path"]).is_file()
-    ok("media-notes.py: probe (vault/attached_pic/samples), 1-pass scenes, optional --scenes fuse, clips -avoid_negative_ts + smoke")
+    bad({"sections": [{"title": "A"}, {"title": "B", "start": "01:00"}, {"title": "", "start": "00:30"}, {"title": "D", "start": "oops"}]},
+        "section 3: missing title", "section 3: start 00:30 is not after the previous section", "section 4: missing or invalid start 'oops'")
+    bad({"sections": [{"title": "A"}, {"title": "B"}]}, "section 2: missing or invalid start None")
+    bad({"sections": [{"title": "A"}, {"title": "B", "start": "nan"}, {"title": "C", "start": -5}]}, "invalid start 'nan'", "invalid start -5")
+    bad({"sections": [{"title": "A"}, {"title": "B", "start": "59:00"}]}, "section 2: start 59:00 is past the end of the recording (03:00)")
+    bad({"sections": [{"title": "A", "quotes": ["Any questions?"]}, {"title": "B", "start": "01:07", "quotes": ["we never said this"]}]},
+        "section 1: quote not verbatim in this section (it is spoken at 02:10): 'Any questions?'",
+        "section 2: quote not verbatim in this section (it is nowhere in the transcript): 'we never said this'")
+    bad({"sections": [{"title": "A", "quotes": ["?!"]}]}, "section 1: quote not verbatim")
+    bad({"sections": []}, "non-empty"); bad({"sections": ["x"]}, "non-empty"); bad("NOT JSON{", "cannot read outline")
+    bad({"sections": [{"title": "A"}]}, "--transcript, --scenes, or both", transcript=None, scenes=None)
+    (d / "empty.srt").write_text("WEBVTT\n"); (d / "junk.json").write_text('{"segments": [{"text": "no times"}]}')
+    bad({"sections": [{"title": "A"}]}, "no timing found", transcript="empty.srt", scenes=None)
+    bad({"sections": [{"title": "A"}]}, "unsupported transcript JSON", transcript="junk.json", scenes=None)
+    bad({"sections": [{"title": "A"}]}, "transcript not found", transcript="missing.srt", scenes=None)
+    (d / "broken-scenes.json").write_text('{"duration_seconds": 60, "scenes": [{"keyframe": "k.jpg"}]}')
+    bad({"sections": [{"title": "A"}]}, "unsupported scenes file", scenes="broken-scenes.json")
+    r = fuse("--outline", str(d / "one.json"), "--transcript", str(d / "empty.srt"), "--scenes", str(d / "scenes.json"), "--out", str(d / "nocues"))
+    assert r.returncode == 0 and "Warning: no cues found" in r.stderr and "section 1 has no transcript lines" not in r.stderr
+    ok("media.py fuse: tiled sections, verified time-stamped quotes, scene timelines, SRT/VTT/JSON, audio-only & silent, rejected outlines")
 
 
-def test_analyze_video() -> None:
-    av = [sys.executable, "-B", str(REPO / "scripts/analyze-video.py")]
-    h = run(av + ["--help"]).stdout
+def test_media_analyze() -> None:
+    h = run(MP + ["analyze", "--help"]).stdout
     for tok in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "VIDEO_API_BASE", "VIDEO_API_KEY", "VIDEO_MODEL", "~google/gemini-flash-latest"):
         assert tok in h
-    empty = TMP / "empty.mp4"; empty.write_bytes(b"")
-    base_e = clean_env(OPENROUTER_API_KEY=None, OPENAI_API_KEY=None, VIDEO_API_KEY=None, VIDEO_API_BASE=None)
+    d = TMP / "analyze"; d.mkdir()
+    empty = d / "empty.mp4"; empty.write_bytes(b"")
+    img1, img2 = d / "a.jpg", d / "b.png"; img1.write_bytes(b"\xff\xd8\xff\xd9"); img2.write_bytes(b"\x89PNG")
+    base_e = clean_env(OPENROUTER_API_KEY=None, OPENAI_API_KEY=None, VIDEO_API_KEY=None, VIDEO_API_BASE=None, VIDEO_MODEL=None)
     for extra, args, tok in (
         ({}, ["/no/vid.mp4"], "file not found"),
         ({}, [str(empty)], "VIDEO_API_KEY"),
         ({"VIDEO_API_KEY": "k"}, [str(empty), "--max-mb", "-1"], "--max-mb"),
+        ({"VIDEO_API_KEY": "k"}, [str(empty), "--frames", "-1"], "--frames"),
+        ({"VIDEO_API_KEY": "k"}, [str(empty), str(img1)], "one video or one or more images"),
+        ({"VIDEO_API_KEY": "k"}, [str(empty), str(empty)], "one video or one or more images"),
         ({"OPENROUTER_API_KEY": "or", "VIDEO_API_BASE": "http://192.0.2.1:8080/v1"}, [str(empty)], "http://192.0.2.1"),
         ({"OPENROUTER_API_KEY": "or", "VIDEO_API_BASE": "https://evil.example/openrouter.ai/v1"}, [str(empty)], "https://evil.example"),
         ({"OPENAI_API_KEY": "oa"}, [str(empty)], "OPENROUTER_API_KEY"),
         ({"OPENROUTER_API_KEY": "or", "VIDEO_API_BASE": "https://api.openai.com/v1"}, [str(empty)], "OPENAI_API_KEY"),
         ({"OPENROUTER_API_KEY": "or", "VIDEO_API_BASE": "http://openrouter.ai/api/v1"}, [str(empty)], "http://openrouter.ai"),
         ({"OPENAI_API_KEY": "oa", "VIDEO_API_BASE": "http://api.openai.com/v1"}, [str(empty)], "http://api.openai.com"),
+        ({"VIDEO_API_KEY": "k", "VIDEO_API_BASE": "ftp://example.com/v1"}, [str(empty)], "invalid VIDEO_API_BASE"),
     ):
-        r = run(av + args, env={**base_e, **extra}); assert r.returncode != 0 and tok in r.stderr, (extra, r.stderr)
+        r = run(MP + ["analyze", *args], env={**base_e, **extra})
+        assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr, (extra, r.stderr)
 
-    # Loopback HTTP server: keyless loopback (no ambient cloud key leak!), explicit key, JPEG keyframes + timestamps, 400/422 hint, reasoning_content
-    seen_auth: list[str | None] = []
-    seen_bodies: list[dict] = []
-    class H(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *a): pass
-        def do_POST(self):
-            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            seen_auth.append(self.headers.get("Authorization"))
-            try: seen_bodies.append(json.loads(raw.decode("utf-8")))
-            except Exception: seen_bodies.append({})
-            if self.path.startswith("/redir/"):
-                self.send_response(302); self.send_header("Location", "/ok/v1/chat/completions"); self.send_header("Content-Length", "0")
-                self.end_headers(); return
-            if self.path.startswith("/http400/"):
-                body = b'{"error":"video unsupported"}'
-                self.send_response(400); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body)))
-                self.end_headers(); self.wfile.write(body); return
-            routes = {
-                "/ok/": ("application/json", json.dumps({"choices": [{"message": {"content": "ok-vid"}}]}).encode()),
-                "/errnull/": ("application/json", json.dumps({"error": None, "choices": [{"message": {"content": "null-err-ok"}}]}).encode()),
-                "/errreal/": ("application/json", json.dumps({"error": {"message": "bad req"}}).encode()),
-                "/html/": ("text/html", b"<html>502</html>"),
-                "/nullmsg/": ("application/json", json.dumps({"choices": [{"message": None}]}).encode()),
-                "/reason/": ("application/json", json.dumps({"choices": [{"message": {"content": "", "reasoning_content": "thinking..."}}]}).encode()),
-            }
-            ctype, body = next((v for k, v in routes.items() if self.path.startswith(k)), ("text/plain", b""))
-            self.send_response(200); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
-            self.end_headers(); self.wfile.write(body)
-    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        port = srv.server_address[1]
-        def call(route: str, extra_args: list[str] | None = None, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-            env = {**base_e, "VIDEO_API_BASE": f"http://127.0.0.1:{port}/{route}/v1", **(extra_env or {})}
-            return run(av + [str(empty), *(extra_args or [])], env=env)
-        # Keyless loopback succeeds WITHOUT VIDEO_API_KEY and NEVER leaks ambient OPENROUTER/OPENAI keys
-        r = call("ok", extra_env={"OPENROUTER_API_KEY": "secret-or", "OPENAI_API_KEY": "secret-oa"})
-        assert r.returncode == 0 and r.stdout.strip() == "ok-vid" and seen_auth[-1] is None
-        r = call("ok", extra_env={"VIDEO_API_KEY": "local-k"})
-        assert r.returncode == 0 and r.stdout.strip() == "ok-vid" and seen_auth[-1] == "Bearer local-k"
+    with ApiServer() as api:
+        def call(route: str, *args: str, files: tuple[Path, ...] = (empty,), **env: str) -> subprocess.CompletedProcess[str]:
+            return run(MP + ["analyze", *map(str, files), *args], env={**base_e, "VIDEO_API_BASE": api.base(route), **env})
+        # Keyless loopback works without VIDEO_API_KEY and never leaks ambient cloud keys; an explicit key is sent
+        r = call("ok", OPENROUTER_API_KEY="secret-or", OPENAI_API_KEY="secret-oa")
+        assert r.returncode == 0 and r.stdout.strip() == "ok-vid" and api.auth[-1] is None
+        assert api.bodies[-1]["model"] == "~google/gemini-flash-latest"
+        video_part, text_part = api.bodies[-1]["messages"][0]["content"]
+        assert video_part["video_url"]["url"].startswith("data:video/mp4;base64,") and text_part["text"] == "Describe in detail what is shown."
+        r = call("ok", "--model", "local/vision", VIDEO_API_KEY="local-k")
+        assert r.returncode == 0 and api.auth[-1] == "Bearer local-k" and api.bodies[-1]["model"] == "local/vision"
+        assert call("ok", VIDEO_MODEL="env/model").returncode == 0 and api.bodies[-1]["model"] == "env/model"
         r = call("errnull"); assert r.returncode == 0 and r.stdout.strip() == "null-err-ok"
         r = call("errreal"); assert r.returncode != 0 and "API error: bad req" in r.stderr and "Traceback" not in r.stderr
-        r = call("http400"); assert r.returncode != 0 and "--keyframes 8" in r.stderr
-        prev_n = len(seen_auth)
-        r = call("redir", extra_env={"VIDEO_API_KEY": "secret-redir"})
-        assert r.returncode != 0 and "302" in r.stderr and len(seen_auth) == prev_n + 1, (r.stderr, len(seen_auth) - prev_n)
+        r = call("http400"); assert r.returncode != 0 and "--frames 8" in r.stderr
+        seen = len(api.auth)
+        r = call("redir", VIDEO_API_KEY="secret-redir")  # a redirect is refused, so the key and the media go nowhere else
+        assert r.returncode != 0 and "302" in r.stderr and len(api.auth) == seen + 1, r.stderr
         r = call("reason"); assert r.returncode != 0 and "reasoning_content" in r.stderr
-        for bad_r in ("html", "nullmsg"):
-            r = call(bad_r); assert r.returncode != 0 and "Error:" in r.stderr and "Traceback" not in r.stderr
-        # Keyframes mode: 1080p-capped JPEG + extracted timestamps prepended to prompt
-        kf_bin = TMP / "avkf"; kf_log = TMP / "avkf.log"
-        write_exec(kf_bin / "ffprobe", "#!/usr/bin/env bash\necho 100.0\n")
-        write_exec(kf_bin / "ffmpeg", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{kf_log}"\nprintf "\\xff\\xd8\\xff\\xd9" > "${{@: -1}}"\n')
-        r = call("ok", extra_args=["--keyframes", "2", "--prompt", "Check slides"],
-                 extra_env={"PATH": f"{kf_bin}:{os.environ['PATH']}"})
+        for route in ("html", "nullmsg"):
+            r = call(route); assert r.returncode != 0 and "Error:" in r.stderr and "Traceback" not in r.stderr
+        # --frames: timestamped 1080p-capped JPEGs instead of the video
+        b = mock_media_bin(d / "bin", 100.0)
+        r = call("ok", "--frames", "2", "--prompt", "Check slides", PATH=f"{b}:{os.environ['PATH']}")
         assert r.returncode == 0, r.stderr
-        parts = seen_bodies[-1]["messages"][0]["content"]
+        parts = api.bodies[-1]["messages"][0]["content"]
         assert len(parts) == 3 and all(p["image_url"]["url"].startswith("data:image/jpeg;base64,") for p in parts[:2])
-        assert parts[2]["text"].startswith("Keyframes extracted at: 1=00:25, 2=01:15\n\nCheck slides")
-        assert "scale=-2:'min(1080,ih)'" in kf_log.read_text() and "-q:v 2" in kf_log.read_text()
-    finally:
-        srv.shutdown(); srv.server_close()
+        assert parts[2]["text"] == "Frames at: 1=00:25, 2=01:15\n\nCheck slides" and "scale=-2:'min(1080,ih)'" in (b / "ffmpeg.log").read_text()
+        # Images: several stills in one request, labelled by file name; --json wraps the answer
+        r = call("ok", "--prompt", "Transcribe", "--json", files=(img1, img2))
+        assert r.returncode == 0, r.stderr
+        parts = api.bodies[-1]["messages"][0]["content"]
+        assert [p["image_url"]["url"].split(";")[0] for p in parts[:2]] == ["data:image/jpeg", "data:image/png"]
+        assert parts[2]["text"] == "Images in order: 1=a.jpg, 2=b.png\n\nTranscribe"
+        assert json.loads(r.stdout) == {"model": "~google/gemini-flash-latest", "mode": "images", "files": [str(img1), str(img2)], "content": "ok-vid"}
 
-    # Compress failure reporting & unit check on default model / hostname / loopback / key priority
-    avm = TMP / "avm"; avm_log = TMP / "avm.log"
-    write_exec(avm / "ffmpeg", f'#!/usr/bin/env bash\n[[ "${{2:-}}" == "-encoders" ]] && {{ echo libx264; exit 0; }}\nprintf "%s\\n" "$*" >> "{avm_log}"\necho "mock decode err" >&2; exit 1\n')
-    big = TMP / "big.mp4"; big.write_bytes(b"\0" * 20480)
-    r = run(av + [str(big), "--max-mb", "0.001", "--compress"], env={**base_e, "VIDEO_API_KEY": "k", "PATH": f"{avm}:{os.environ['PATH']}"})
-    assert r.returncode != 0 and "mock decode err" in r.stderr and "(0.0 MB)" not in r.stderr
-    assert "scale=-2:'min(720,trunc(ih/2)*2)'" in avm_log.read_text()
-    spec = importlib.util.spec_from_file_location("av", str(REPO / "scripts/analyze-video.py"))
+    # Oversize video: refused without --compress; a failed compression reports ffmpeg's error, not a fake size
+    big = d / "big.mp4"; big.write_bytes(b"\0" * 20480)
+    r = run(MP + ["analyze", str(big), "--max-mb", "0.001"], env={**base_e, "VIDEO_API_KEY": "k"})
+    assert r.returncode != 0 and "--compress or --frames N" in r.stderr
+    bf = d / "failbin"
+    write_exec(bf / "ffmpeg", f'#!/usr/bin/env bash\n[[ "$*" == *"-encoders"* ]] && {{ echo libx264; exit 0; }}\nprintf "%s\\n" "$*" >> "{bf}/ffmpeg.log"\necho "mock decode err" >&2; exit 1\n')
+    r = run(MP + ["analyze", str(big), "--max-mb", "0.001", "--compress"], env={**base_e, "VIDEO_API_KEY": "k", "PATH": f"{bf}:{os.environ['PATH']}"})
+    assert r.returncode != 0 and "mock decode err" in r.stderr and "0.0 MB" not in r.stderr and "Traceback" not in r.stderr
+    assert "scale=-2:'min(720,trunc(ih/2)*2)'" in (bf / "ffmpeg.log").read_text()
+
+    spec = importlib.util.spec_from_file_location("media_tool", str(MEDIA_PY))
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)  # type: ignore[union-attr]
     assert mod.DEFAULT_MODEL == "~google/gemini-flash-latest"
-    assert mod.endpoint_hostname("https://OPENROUTER.AI/api/v1") == "openrouter.ai"
-    assert mod.endpoint_hostname("https://evil.example/openrouter.ai/v1") == "evil.example"
     orig = dict(os.environ)
     try:
         for k in ("VIDEO_API_BASE", "VIDEO_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"): os.environ.pop(k, None)
         os.environ.update({"OPENROUTER_API_KEY": "or-k", "OPENAI_API_KEY": "oa-k", "VIDEO_API_BASE": "https://OPENROUTER.AI/api/v1"})
-        assert mod.resolve_endpoint()[1] == "or-k"
-        os.environ["VIDEO_API_BASE"] = "https://api.openai.com/v1"; assert mod.resolve_endpoint()[1] == "oa-k"
+        assert mod.resolve_endpoint() == ("https://OPENROUTER.AI/api/v1/chat/completions", "or-k")
+        os.environ["VIDEO_API_BASE"] = "https://api.openai.com/v1/chat/completions"
+        assert mod.resolve_endpoint() == ("https://api.openai.com/v1/chat/completions", "oa-k")
         for lb in ("http://127.0.0.1:18010/v1", "http://localhost:8080/v1", "http://[::1]:18010/v1"):
             os.environ["VIDEO_API_BASE"] = lb; assert mod.resolve_endpoint()[1] == ""
         os.environ["VIDEO_API_KEY"] = "ov-k"; assert mod.resolve_endpoint()[1] == "ov-k"
     finally:
         os.environ.clear(); os.environ.update(orig)
-    ok("analyze-video.py: Gemini 4 default, keyless loopback (no cloud leak), JPEG keyframes+ts, 400/reasoning hints")
+    assert (mod.seconds(90), mod.seconds("1:30"), mod.seconds("0:01:30,500"), mod.seconds(" 7.25 ")) == (90.0, 90.0, 90.5, 7.25)
+    assert (mod.clock(59.9), mod.clock(3599), mod.clock(3600), mod.clock(-3)) == ("00:59", "59:59", "1:00:00", "00:00")
+    assert mod.squash("Ça va — «très» BIEN!\nﬁn") == "çavatrèsbienfin"
+    ok("media.py analyze: keyless loopback (no cloud-key leak), https-only ambient keys, no redirects, video/frames/images modes, clean errors")
 
 
 def test_transcribe() -> None:
-    tr = str(REPO / "scripts/transcribe")
+    tr = str(TRANSCRIBE)
     help_out = run([tr, "--help"]).stdout
-    assert "--download-model" in help_out and "--denoise" in help_out
+    assert all(tok in help_out for tok in ("--download-model", "--denoise", "WHISPER_MODEL_DIR", "stdout"))
     wav = TMP / "s.wav"; wav.write_bytes(b"")
     assert "File not found" in run([tr, "/no/a.mp3"]).stderr
     assert "Invalid --format" in run([tr, str(wav), "--format", "bogus"]).stderr
@@ -768,12 +1037,22 @@ def test_transcribe() -> None:
                 write_exec(b / "ffmpeg", '#!/usr/bin/env bash\nprintf RIFFmock > "${@: -1}"\n')
         return b
 
+    # Mock whisper.cpp: indents text lines by one space like the real one, echoes the transcript on stdout, writes every -o* format asked for
+    CPP = ('#!/usr/bin/env bash\nset -euo pipefail\nof="" a="" fmts=()\n'
+           'while [[ $# -gt 0 ]]; do case "$1" in -of) of="$2"; shift 2;; -f) a="$2"; shift 2;; -otxt) fmts+=(txt); shift;; -osrt) fmts+=(srt); shift;;'
+           ' -ovtt) fmts+=(vtt); shift;; -oj) fmts+=(json); shift;; *) shift;; esac; done\n[[ -f "$a" ]]\necho "TRANSCRIPT ECHO"\n'
+           'for f in "${fmts[@]}"; do case "$f" in\n'
+           '  txt) printf " hi there\\n  two spaces\\n" > "$of.txt" ;;\n'
+           '  srt) printf "1\\n00:00:00,000 --> 00:00:01,000\\n hi there\\n\\n2\\n00:00:01,000 --> 00:00:02,000\\n  two spaces" > "$of.srt" ;;\n'
+           '  vtt) printf "WEBVTT\\n\\n00:00:00.000 --> 00:00:01.000\\n hi there\\n" > "$of.vtt" ;;\n'
+           '  json) printf "{\\n \\"transcription\\": []\\n}\\n" > "$of.json" ;;\nesac; done\n')
+
     # No implicit nix fallback when WHISPER_NIX_FLAKE unset
     b_nix = mkbin("nix"); write_exec(b_nix / "nix", '#!/usr/bin/env bash\necho NIX_RAN >&2; exit 99\n')
     r = run([tr, str(wav)], env=clean_env(WHISPER_NIX_FLAKE=None, PATH=str(b_nix)))
     assert r.returncode != 0 and "No Whisper backend found" in r.stderr and "NIX_RAN" not in r.stderr
 
-    mp4 = TMP / "my-lecture.mp4"
+    mp4 = TMP / "my lecture.mp4"
     if shutil.which("ffmpeg"):
         run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1",
              "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1", "-c:v", "mpeg4", "-c:a", "aac", str(mp4)])
@@ -781,7 +1060,7 @@ def test_transcribe() -> None:
         mp4.write_text("mp4\n")
     model = TMP / "ggml-tiny.bin"; model.write_text("m\n")
 
-    # Inline Python faster_whisper backend (stubbed in $TMP): all formats, options, fail-fast guards, media-notes.py fuse compatibility!
+    # Inline Python faster_whisper backend (stubbed in $TMP): all formats, options, fail-fast guards, media.py fuse compatibility
     fw_stub = TMP / "fw_stub"; fw_stub.mkdir()
     fw_rec = TMP / "fw_rec.json"
     (fw_stub / "faster_whisper.py").write_text(f"""
@@ -802,55 +1081,79 @@ class WhisperModel:
     r = run([tr, "-m", "large-v3-turbo", "-l", "en", "-f", "all", "-t", "4", "--prompt", "Euler Lagrange", "--denoise",
              "-o", str(o_fw), str(mp4)], env=env_fw)
     assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == [str(o_fw / f"my lecture.{ext}") for ext in ("txt", "srt", "vtt", "json")]  # stdout: written paths only
     assert not list(t_fw.iterdir())
     rec = json.loads(fw_rec.read_text())
     assert rec["init"]["model_name"] == "large-v3-turbo" and rec["init"]["cpu_threads"] == 4
     assert rec["init"]["compute_type"] in ("int8", "float16") and rec["kwargs"]["language"] == "en"
     assert rec["kwargs"]["initial_prompt"] == "Euler Lagrange"
-    srt_txt = (o_fw / "my-lecture.srt").read_text()
+    srt_txt = (o_fw / "my lecture.srt").read_text()
     assert "1\n00:00:00,500 --> 00:00:02,000\nHello world.\n\n2\n00:00:02,500 --> 00:00:05,000\nSecond line.\n" == srt_txt
-    assert (o_fw / "my-lecture.vtt").read_text().startswith("WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nHello world.")
-    assert (o_fw / "my-lecture.txt").read_text() == "Hello world.\nSecond line.\n"
-    jout = json.loads((o_fw / "my-lecture.json").read_text())
+    assert (o_fw / "my lecture.vtt").read_text().startswith("WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nHello world.")
+    assert (o_fw / "my lecture.txt").read_text() == "Hello world.\nSecond line.\n"
+    jout = json.loads((o_fw / "my lecture.json").read_text())
     assert jout["language"] == "en" and len(jout["segments"]) == 2 and jout["segments"][1]["id"] == 2
-    # media-notes.py fuse cleanly parses faster_whisper SRT/VTT/JSON outputs without --scenes
-    fw_segs = o_fw / "segs.json"; fw_segs.write_text('{"metadata":{"title":"FW"},"sections":[{"section_id":1,"start_seconds":0,"end_seconds":6}]}')
+    # media.py fuse parses every transcript format this backend writes
+    fw_out = o_fw / "outline.json"; fw_out.write_text('{"sections":[{"title":"FW","quotes":["hello world"]}]}')
     for ext in ("srt", "vtt", "json"):
-        assert run([sys.executable, "-B", str(REPO / "scripts/media-notes.py"), "fuse", "--transcript", str(o_fw / f"my-lecture.{ext}"),
-                    "--segments", str(fw_segs), "--out", str(o_fw / f"fused-{ext}.json")]).returncode == 0
-        ex = json.loads((o_fw / f"fused-{ext}.json").read_text())["segments"][0]["transcript_excerpt"]
-        assert "Hello world." in ex and "Second line." in ex, (ext, ex)
+        assert run(MP + ["fuse", "--outline", str(fw_out), "--transcript", str(o_fw / f"my lecture.{ext}"), "--out", str(o_fw / f"fused-{ext}")]).returncode == 0
+        sec = json.loads((o_fw / f"fused-{ext}/01.json").read_text())
+        assert sec["timeline"][0]["lines"] == ["[00:00] Hello world.", "[00:02] Second line."] and sec["quotes"][0]["time"] == "00:00", ext
     # Fail-fast guards on py-faster-whisper: .bin model and -- extra args rejected
     assert "not whisper.cpp .bin" in run([tr, "-m", str(model), "-o", str(o_fw), str(mp4)], env=env_fw).stderr
     assert "not supported" in run([tr, "-o", str(o_fw), str(mp4), "--", "--extra"], env=env_fw).stderr
+
     # --denoise forces ffmpeg voice filter even on already 16kHz mono WAV
-    b_dn, dn_log = mkbin("dn"), TMP / "dn.log"
+    b_dn, dn_log, o_dn = mkbin("dn"), TMP / "dn.log", TMP / "odn"
     write_exec(b_dn / "ffprobe", "#!/usr/bin/env bash\necho pcm_s16le,16000,1\n")
     write_exec(b_dn / "ffmpeg", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "{dn_log}"\nprintf RIFF > "${{@: -1}}"\n')
-    write_exec(b_dn / "whisper-cli", "#!/usr/bin/env bash\nexit 0\n")
-    assert run([tr, "--denoise", "-m", str(model), "-o", str(o_fw), str(wav)], env=clean_env(PATH=str(b_dn))).returncode == 0
+    write_exec(b_dn / "whisper-cli", CPP)
+    assert run([tr, "--denoise", "-m", str(model), "-o", str(o_dn), str(wav)], env=clean_env(PATH=str(b_dn))).returncode == 0
     assert "highpass=f=200,lowpass=f=3000,afftdn" in dn_log.read_text()
+    dn_log.unlink()  # a 16 kHz mono WAV (any case of .WAV) is passed through untouched
+    wav_up = TMP / "S2.WAV"; wav_up.write_bytes(b"")
+    assert run([tr, "-m", str(model), "-o", str(o_dn), str(wav_up)], env=clean_env(PATH=str(b_dn))).returncode == 0 and not dn_log.exists()
 
-    # Mock whisper-cli + mock python whisper CLI (basename preservation & zero temp leaks)
-    b_cpp, t_cpp, o_cpp = mkbin("cpp", True), TMP / "tcpp", TMP / "ocpp"; t_cpp.mkdir(); o_cpp.mkdir()
-    write_exec(b_cpp / "whisper-cli", '#!/usr/bin/env bash\nset -euo pipefail\nof="" a=""\nwhile [[ $# -gt 0 ]]; do case "$1" in -of) of="$2"; shift 2;; -f) a="$2"; shift 2;; *) shift;; esac; done\n[[ -f "$a" ]]; printf "1\\n00:00:00,000 --> 00:00:01,000\\nhi\\n" > "${of}.srt"\n')
-    assert run([tr, "-m", str(model), "-o", str(o_cpp), "-f", "srt", str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_cpp))).returncode == 0
-    assert (o_cpp / "my-lecture.srt").is_file() and not list(t_cpp.iterdir())
+    # whisper.cpp backend: basename kept (spaces included), one-space indent stripped, transcript echo kept off stdout, zero temp leaks
+    b_cpp, t_cpp, o_cpp = mkbin("cpp", True), TMP / "tcpp", TMP / "ocpp"; t_cpp.mkdir()
+    write_exec(b_cpp / "whisper-cli", CPP)
+    r = run([tr, "-m", str(model), "-o", str(o_cpp), "-f", "all", str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_cpp)))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == [str(o_cpp / f"my lecture.{ext}") for ext in ("txt", "srt", "vtt", "json")] and "TRANSCRIPT ECHO" not in r.stdout + r.stderr
+    assert (o_cpp / "my lecture.txt").read_text() == "hi there\n two spaces\n"
+    assert (o_cpp / "my lecture.srt").read_text() == "1\n00:00:00,000 --> 00:00:01,000\nhi there\n\n2\n00:00:01,000 --> 00:00:02,000\n two spaces\n"
+    assert (o_cpp / "my lecture.vtt").read_text() == "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhi there\n"
+    assert (o_cpp / "my lecture.json").read_text() == '{\n "transcription": []\n}\n' and not list(t_cpp.iterdir())
+    # Relative --output-dir still prints absolute paths; models resolve by name through WHISPER_MODEL_DIR
+    mdir = TMP / "models"; mdir.mkdir(); (mdir / "ggml-base.bin").write_text("m\n")
+    rel_cwd = TMP / "relcwd"; rel_cwd.mkdir()
+    r = run([tr, "-m", "base", "-o", "sub/dir", str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_cpp), WHISPER_MODEL_DIR=str(mdir)), cwd=rel_cwd)
+    assert r.returncode == 0 and r.stdout.strip() == str(rel_cwd / "sub/dir/my lecture.srt"), r.stderr
+    r = run([tr, "-m", "small", "-o", str(o_cpp), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_cpp), WHISPER_MODEL_DIR=str(mdir)))
+    assert r.returncode != 0 and f"Whisper model not found at {mdir}/ggml-small.bin" in r.stderr and "--download-model" in r.stderr
+    # A backend that exits 0 without writing is an error, never a phantom transcript; an empty transcript is flagged
+    b_none = mkbin("none", True); write_exec(b_none / "whisper-cli", "#!/usr/bin/env bash\nexit 0\n")
+    r = run([tr, "-m", str(model), "-o", str(TMP / "onone"), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
+    assert r.returncode != 0 and "wrote no srt output" in r.stderr and r.stdout == "" and not list(t_cpp.iterdir())
+    write_exec(b_none / "whisper-cli", '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == "-of" ]] && : > "$2.srt"; shift; done\n')
+    r = run([tr, "-m", str(model), "-o", str(TMP / "onone"), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
+    assert r.returncode == 0 and "is empty" in r.stderr and r.stdout.strip() == str(TMP / "onone/my lecture.srt")
 
     b_py, t_py, o_py = mkbin("py", True), TMP / "tpy", TMP / "opy"; t_py.mkdir(); o_py.mkdir()
-    write_exec(b_py / "whisper", '#!/usr/bin/env bash\nset -euo pipefail\na="$1"; shift; od=. fmt=srt\nwhile [[ $# -gt 0 ]]; do case "$1" in --output_dir) od="$2"; shift 2;; --output_format) fmt="$2"; shift 2;; *) shift;; esac; done\ns="$(basename "$a")"; printf "ok\\n" > "${od}/${s%.*}.${fmt}"\n')
-    assert run([tr, "-o", str(o_py), "-f", "srt", str(mp4)], env=clean_env(TMPDIR=str(t_py), PATH=str(b_py))).returncode == 0
-    assert (o_py / "my-lecture.srt").is_file() and not list(t_py.iterdir())
+    write_exec(b_py / "whisper", '#!/usr/bin/env bash\nset -euo pipefail\na="$1"; shift; od=. fmt=srt\nwhile [[ $# -gt 0 ]]; do case "$1" in --output_dir) od="$2"; shift 2;; --output_format) fmt="$2"; shift 2;; *) shift;; esac; done\ns="$(basename "$a")"; printf " keep indent\\n" > "${od}/${s%.*}.${fmt}"\n')
+    r = run([tr, "-o", str(o_py), "-f", "srt", str(mp4)], env=clean_env(TMPDIR=str(t_py), PATH=str(b_py)))
+    assert r.returncode == 0 and r.stdout.strip() == str(o_py / "my lecture.srt") and not list(t_py.iterdir())
+    assert (o_py / "my lecture.srt").read_text() == " keep indent\n"  # only whisper.cpp output is re-indented
 
     # Failed download cleans TMP_MODEL & TMP_DIR; slash-guard fails fast before ffmpeg
     b_dl, t_dl, xdg = mkbin("dl", True), TMP / "tdl", TMP / "xdg"; t_dl.mkdir(); xdg.mkdir()
-    write_exec(b_dl / "whisper-cli", "#!/usr/bin/env bash\nexit 0\n")
+    write_exec(b_dl / "whisper-cli", CPP)
     write_exec(b_dl / "curl", '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == "-o" ]] && { printf partial > "$2"; shift 2; } || shift; done; exit 22\n')
-    r = run([tr, "--download-model", "-m", "tiny", "-o", str(o_cpp), str(mp4)], env=clean_env(TMPDIR=str(t_dl), XDG_DATA_HOME=str(xdg), PATH=str(b_dl)))
+    r = run([tr, "--download-model", "-m", "tiny", "-o", str(o_cpp), str(mp4)], env=clean_env(TMPDIR=str(t_dl), XDG_DATA_HOME=str(xdg), WHISPER_MODEL_DIR=None, PATH=str(b_dl)))
     assert r.returncode == 22 and not list(t_dl.iterdir()) and not list(xdg.rglob("*.tmp.*"))
 
     b_ff, t_ff = mkbin("ff"), TMP / "tff"; t_ff.mkdir()
-    write_exec(b_ff / "whisper-cli", "#!/usr/bin/env bash\nexit 0\n")
+    write_exec(b_ff / "whisper-cli", CPP)
     write_exec(b_ff / "ffmpeg", '#!/usr/bin/env bash\necho FFMPEG_RAN >&2; exit 99\n')
     r = run([tr, "--model", "/bad/path/model.bin", "-o", str(o_cpp), str(mp4)], env=clean_env(TMPDIR=str(t_ff), PATH=str(b_ff)))
     assert r.returncode != 0 and "Whisper model file not found" in r.stderr and "FFMPEG_RAN" not in r.stderr and not list(t_ff.iterdir())
@@ -870,9 +1173,9 @@ class WhisperModel:
     assert not list(t_sig.iterdir()), f"SIGTERM leaked temp dir: {list(t_sig.iterdir())}"
 
     # detect_vulkan_icd returns 0 under set -euo pipefail when GPU vendor matches but no ICD exists
-    tr_src = (REPO / "scripts/transcribe").read_text(encoding="utf-8")
+    tr_src = TRANSCRIBE.read_text(encoding="utf-8")
     m_vk = re.search(r"detect_vulkan_icd\(\) \{.*?\n\}", tr_src, re.S)
-    assert m_vk, "detect_vulkan_icd not found in scripts/transcribe"
+    assert m_vk, "detect_vulkan_icd not found in transcribe"
     vk_root = TMP / "vk"; (vk_root / "sys/class/drm/card0/device").mkdir(parents=True)
     (vk_root / "sys/bus/pci/devices/0000:00:02.0").mkdir(parents=True)
     (vk_root / "icd").mkdir(parents=True)
@@ -916,40 +1219,224 @@ class WhisperModel:
         if child_pid is not None:
             try: os.kill(child_pid, signal.SIGKILL)
             except ProcessLookupError: pass
-    ok("transcribe: validation, faster_whisper inline backend, --denoise, no implicit nix, fast-fail, cpp/py, vulkan ICD, download & SIGTERM/SIGINT cleanup")
+    ok("transcribe: paths-only stdout, whisper.cpp indent fix, missing/empty output, WHISPER_MODEL_DIR, faster_whisper, --denoise, no implicit nix, vulkan ICD, signal cleanup")
+
+
+def skill_blocks(name: str, lang: str = "bash") -> list[str]:
+    return re.findall(rf"^```{lang}\n(.*?)^```", (SKILLS / name / "SKILL.md").read_text(encoding="utf-8"), re.S | re.M)
+
+
+def test_standalone_skills() -> None:
+    """Each media skill is copied ALONE into a sandbox (no repo, no ~/.agents, empty HOME, foreign cwd, minimal PATH)
+    and every command its SKILL.md documents is executed from that copy."""
+    root = TMP / "standalone"; home = root / "home"; home.mkdir(parents=True); (root / "tmp").mkdir()
+    # Minimal PATH: coreutils, python3, mock ffmpeg/ffprobe; the Whisper backend is a stub faster_whisper module
+    b = mock_media_bin(root / "bin", 1500, score_lines(1500, {t: 0.03 for t in (300, 600, 900, 1200)}))
+    for tool in ("bash", "env", "dirname", "basename", "mkdir", "mktemp", "rm", "mv", "cat", "uname", "cp"):
+        os.symlink(shutil.which(tool), b / tool)  # type: ignore[arg-type]
+    os.symlink(sys.executable, b / "python3")
+    stub = root / "pystub"; stub.mkdir()
+    (stub / "faster_whisper.py").write_text(
+        "from types import SimpleNamespace as NS\n"
+        "class WhisperModel:\n"
+        "    def __init__(self, *a, **k): pass\n"
+        "    def transcribe(self, audio, **k):\n"
+        "        return iter([NS(start=1.0, end=9.0, text='Words copied exactly from the transcript.'), NS(start=700.0, end=1490.0, text='And the rest.')]), NS(language='en')\n")
+
+    def sandbox(name: str) -> tuple[Path, Path, dict[str, str]]:
+        skill = root / f"only-{name}" / name
+        shutil.copytree(SKILLS / name, skill)
+        cwd = root / f"cwd-{name}"; cwd.mkdir()
+        env = {"HOME": str(home), "PATH": str(b), "TMPDIR": str(root / "tmp"), "PYTHONPATH": str(stub), "PYTHONDONTWRITEBYTECODE": "1", "SKILL": str(skill)}
+        return skill, cwd, env
+
+    def documented(name: str) -> list[str]:
+        """Inline code spans that invoke a bundled script (fenced blocks are executed separately)."""
+        prose = re.sub(r"^```.*?^```", "", (SKILLS / name / "SKILL.md").read_text(encoding="utf-8"), flags=re.S | re.M)
+        return [c for c in re.findall(r"`([^`\n]+)`", prose) if "$SKILL/scripts/" in c]
+
+    def script(lines: list[str], env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        res = run(["bash", "-c", "set -euo pipefail\n" + "\n".join(lines)], env=env, cwd=cwd, timeout=120)
+        assert res.returncode == 0, f"documented commands failed:\n{res.stdout}\n{res.stderr}"
+        return res
+
+    # audio-analysis: the three documented transcribe invocations
+    skill, cwd, env = sandbox("audio-analysis")
+    for media in ("talk.mp4", "meeting.m4a", "lecture.mkv"): (cwd / media).write_bytes(b"0")
+    blocks = skill_blocks("audio-analysis")
+    assert len(blocks) == 1 and blocks[0].count("$SKILL/scripts/transcribe") == 3 and not documented("audio-analysis")
+    res = script(blocks, env, cwd)
+    assert res.stdout.splitlines() == [str(cwd / "talk.srt"), str(cwd / "out/meeting.txt")] + [str(cwd / f"lecture.{e}") for e in ("txt", "srt", "vtt", "json")]
+    assert (cwd / "talk.srt").read_text().startswith("1\n00:00:01,000 --> 00:00:09,000\nWords copied exactly from the transcript.\n")
+
+    # video-analysis: probe, scenes, dense ffmpeg sampling, clip, and all three analyze forms against a loopback endpoint
+    skill, cwd, env = sandbox("video-analysis")
+    (cwd / "demo.mp4").write_bytes(b"0")
+    blocks = skill_blocks("video-analysis")
+    assert [sum(f'media.py" {sub} ' in blk for blk in blocks) for sub in ("probe", "scenes", "clip", "analyze")] == [1, 1, 1, 1] and not documented("video-analysis")
+    with ApiServer() as api:
+        res = script(blocks, {**env, "OUT": str(cwd / "scratch"), "VIDEO_API_BASE": api.base()}, cwd)
+        modes = [[next(k for k in p if k != "type") for p in body["messages"][0]["content"]] for body in api.bodies]
+    assert modes == [["video_url", "text"], ["image_url"] * 8 + ["text"], ["image_url"] * 3 + ["text"]] and res.stdout.count("ok-vid") == 3
+    assert json.loads(res.stdout[: res.stdout.index("\n}\n") + 2])["duration"] == "25:00"
+    assert len(json.loads((cwd / "scratch/scenes.json").read_text())["scenes"]) == 5 and (cwd / "scratch/part.mp4").is_file()
+
+    # take-notes: the whole documented pipeline, feeding fuse the outline example printed in the skill itself
+    skill, cwd, env = sandbox("take-notes")
+    media = root / "course" / "recording.mp4"; media.parent.mkdir(); media.write_bytes(b"0")
+    blocks = [blk.replace("/abs/path/recording.mp4", str(media)) for blk in skill_blocks("take-notes")]
+    steps = ("MEDIA=", 'media.py" probe', "scripts/transcribe", 'media.py" scenes', 'media.py" fuse')
+    assert [next(i for i, tok in enumerate(steps) if tok in blk) for blk in blocks] == [0, 1, 2, 3, 4]
+    example = skill_blocks("take-notes", "json")
+    assert len(example) == 1
+    (root / "outline-example.json").write_text(example[0])
+    blocks.insert(4, f'cp "{root / "outline-example.json"}" "$WORK/outline.json"')
+    inline = documented("take-notes")
+    assert [sum(f"media.py\" {sub} " in c for c in inline) for sub in ("analyze", "clip")] == [1, 1] and len(inline) == 2
+    with ApiServer() as api:
+        script(blocks + inline, {**env, "VIDEO_API_BASE": api.base()}, cwd)
+        assert [len(body["messages"][0]["content"]) for body in api.bodies] == [3]  # two keyframes + the prompt
+    out = media.parent / "recording-notes"
+    assert (media.parent / "recording.srt").is_file() and len(list((out / ".work/probe").glob("sample_*.jpg"))) == 6
+    assert len(list((out / ".work/keyframes").glob("frame_*.jpg"))) == 5 and (out / ".work/clips/s03.mp4").is_file()
+    sec = json.loads((out / ".work/sections/01.json").read_text())
+    assert sec["title"] == "Why decompose a signal?" and sec["quotes"] == [{"text": "words copied exactly from the transcript", "time": "00:01"}]
+    assert [Path(sp["keyframe"]).name for sp in sec["timeline"]] == [f"frame_{i:03d}.jpg" for i in range(1, 6)]
+    assert sum(len(sp["lines"]) for sp in sec["timeline"]) == 2
+    assert json.loads((out / ".work/sections/index.json").read_text())["title"] == "Fourier Series"
+
+    # Nothing reached outside the sandbox: HOME stayed empty (no ~/.agents, no caches) and no bytecode appeared in the copies
+    assert list(home.iterdir()) == [] and not list(root.rglob("__pycache__")) and not list(root.rglob("*.pyc"))
+    ok("standalone skills: audio-analysis, video-analysis, take-notes each copied alone run every documented command (empty HOME, no ~/.agents)")
+
+
+def test_skill_bundles() -> None:
+    """Static contract of a self-contained skill, plus byte-identical vendoring of shared tools."""
+    by_name: dict[str, list[Path]] = {}
+    for sk in sorted(p for p in SKILLS.iterdir() if p.is_dir()):
+        text = (sk / "SKILL.md").read_text(encoding="utf-8")
+        bundled = sorted(p.name for p in (sk / "scripts").iterdir()) if (sk / "scripts").is_dir() else []
+        for tool in bundled:
+            p = sk / "scripts" / tool
+            assert p.is_file() and not p.is_symlink() and os.access(p, os.X_OK), f"{p} must be a regular executable file"
+            assert f"scripts/{tool}" in text, f"{sk.name}/SKILL.md never mentions its bundled scripts/{tool}"
+            by_name.setdefault(tool, []).append(p)
+        referenced = set(re.findall(r"scripts/([A-Za-z0-9._-]+)", text))
+        assert referenced <= set(bundled), f"{sk.name}/SKILL.md references scripts it does not bundle: {referenced - set(bundled)}"
+        for p in [sk / "SKILL.md", *(sk / "scripts" / t for t in bundled)]:  # nothing may reach outside the skill directory
+            body = p.read_text(encoding="utf-8")
+            for banned in ("~/.agents", "AGENTS_HOME", "$HOME/.agents", "bootstrap.sh", "../"):
+                assert banned not in body or sk.name not in MEDIA_SKILLS, f"{p} depends on {banned!r}"
+    assert {t: sorted(p.parent.parent.name for p in ps) for t, ps in by_name.items()} == {
+        "transcribe": ["audio-analysis", "take-notes"], "media.py": ["take-notes", "video-analysis"]}
+    for tool, copies in by_name.items():
+        assert len({sha256(p) for p in copies}) == 1 and len({stat.S_IMODE(os.stat(p).st_mode) for p in copies}) == 1, (
+            f"vendored copies of {tool} drifted — edit one, then: cp -p {copies[0].relative_to(REPO)} {copies[1].relative_to(REPO)}")
+    for tr in by_name["transcribe"]:
+        assert run(["bash", "-n", str(tr)]).returncode == 0
+    ok("skill bundles: every referenced script is bundled and executable, no outside dependencies, vendored copies byte-identical")
+
+
+def test_real_repo_install() -> None:
+    """The real repo over a v2.1.0-style install: media tools leave ~/.agents/scripts/ (pruned), skills arrive self-contained."""
+    case = TMP / "real-install"; home, ah = case / "home", case / "home/.agents"
+    env = clean_env(HOME=str(home), AGENTS_HOME=str(ah))
+    old = {"scripts/transcribe": "#!/bin/sh\necho old transcribe\n", "scripts/media-notes.py": "# old media-notes\n", "scripts/analyze-video.py": "# old analyze\n"}
+    for rel, body in old.items(): write_exec(ah / rel, body)
+    (ah / "scripts/my-own-tool").write_text("user file\n")
+    (ah / ".occams-agentic").mkdir()
+    (ah / ".occams-agentic/manifest.json").write_text(json.dumps({"manifest_version": 2, "version": "2.1.0", "installed": "2026-01-01T00:00:00Z",
+                                                                  "source": "/x", "managed": {rel: sha256(ah / rel) for rel in old}}))
+    with (ah / "scripts/analyze-video.py").open("a") as fh: fh.write("# user tweak\n")
+    res = run(["bash", str(BOOTSTRAP), "--update", "--no-harness"], env=env)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "PRUNE: scripts/transcribe (unmodified)" in out and "PRUNE: scripts/media-notes.py (unmodified)" in out
+    assert "PRUNE: scripts/analyze-video.py (user-modified — backed up first)" in out
+    assert not any((ah / rel).exists() for rel in old) and (ah / "scripts/my-own-tool").read_text() == "user file\n"
+    assert any("# user tweak" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("scripts/analyze-video.py"))
+    managed = manifest(ah)["managed"]
+    assert sorted(k for k in managed if k.startswith("scripts/")) == ["scripts/project-init.py", "scripts/wiki-lint.py"]
+    bundled = ["skills/audio-analysis/scripts/transcribe", "skills/take-notes/scripts/media.py", "skills/take-notes/scripts/transcribe", "skills/video-analysis/scripts/media.py"]
+    assert sorted(k for k in managed if "/scripts/" in k and k.startswith("skills/")) == bundled
+    for rel in bundled:  # installed byte-identical and executable
+        assert sha256(ah / rel) == sha256(REPO / rel) == managed[rel] and stat.S_IMODE(os.stat(ah / rel).st_mode) == 0o755, rel
+    # The README's managed-file count is the manifest's
+    m_count = re.search(r"^(\d+) managed files installed", (REPO / "README.md").read_text(encoding="utf-8"), re.M)
+    assert m_count and int(m_count.group(1)) == len(managed), (m_count and m_count.group(1), len(managed))
+    # No installed file points at a pruned tool, and every managed ~/.agents/... path it names exists after install
+    for rel in managed:
+        if rel.endswith(".md"):
+            body = (ah / rel).read_text(encoding="utf-8")
+            assert not re.search(r"media-notes\.py|analyze-video\.py|\.agents/scripts/transcribe", body), f"stale tool reference in installed {rel}"
+            for ref in re.findall(r"~/\.agents/((?:scripts|skills|prompts|conventions)/[A-Za-z0-9._/-]*[A-Za-z0-9])", body):
+                assert (ah / ref).exists(), f"installed {rel} references missing ~/.agents/{ref}"
+    # The installed copies run in place, from any cwd
+    for rel, args in (("skills/take-notes/scripts/media.py", ["fuse", "--help"]), ("skills/video-analysis/scripts/media.py", ["--help"]),
+                      ("skills/audio-analysis/scripts/transcribe", ["--help"]), ("skills/take-notes/scripts/transcribe", ["--help"])):
+        assert run([str(ah / rel), *args], env=env, cwd=case).returncode == 0, rel
+    again = run(["bash", str(BOOTSTRAP), "--update", "--no-harness"], env=env)
+    assert again.returncode == 0 and not any(tok in again.stdout for tok in ("INSTALL:", "UPDATE:", "PRUNE:", "BACKUP:")), again.stdout
+    assert run(["bash", str(BOOTSTRAP), "--uninstall"], env=env).returncode == 0
+    assert not any((ah / "skills" / name).exists() for name in MEDIA_SKILLS) and (ah / "scripts/my-own-tool").is_file()
+    ok("bootstrap real repo: v2.1.0 media scripts pruned (edited one backed up), skill-bundled tools installed 0755, no dangling references, clean uninstall")
 
 
 def test_repo_hygiene() -> None:
-    assert (REPO / "skills/take-notes/SKILL.md").is_file() and not (REPO / "skills/lecture-notes").exists()
-    assert (REPO / "scripts/media-notes.py").is_file() and not (REPO / "scripts/lecture-media.py").exists()
-    for sk_dir in sorted((REPO / "skills").iterdir()):
+    assert sorted(p.name for p in (REPO / "scripts").iterdir()) == ["project-init.py", "wiki-lint.py"]  # media tools live in their skills
+    assert sorted(p.name for p in SKILLS.iterdir()) == ["audio-analysis", "t3-team", "take-notes", "video-analysis"]
+    for pname in ("notes.md", "wiki.md", "remember.md", "wiki-lint.md"):
+        assert (REPO / "prompts" / pname).is_file(), pname
+    for pf in sorted((REPO / "prompts").glob("*.md")):
+        ptxt = pf.read_text(encoding="utf-8")
+        assert re.match(r"\A---\ndescription: .+\n---\n", ptxt), f"prompt frontmatter must be description-only: {pf}"
+    for sk_dir in sorted(SKILLS.iterdir()):
         sm = sk_dir / "SKILL.md"
         txt = sm.read_text(encoding="utf-8")
-        assert txt.startswith("---\n") and re.search(rf"^name:\s*{re.escape(sk_dir.name)}\s*$", txt, re.M), sm
-        assert "Use when" in txt and "Do not use" in txt, sm
+        fm = re.match(r"\A---\n(.*?)\n---\n", txt, re.S)
+        assert fm, f"missing frontmatter: {sm}"
+        keys = re.findall(r"^([A-Za-z_-]+):", fm.group(1), re.M)
+        assert keys[:2] == ["name", "description"] and set(keys) <= {"name", "description", "compatibility"}, (sm, keys)
+        assert re.search(rf"^name:\s*{re.escape(sk_dir.name)}\s*$", fm.group(1), re.M), sm
+        desc = " ".join(re.search(r"^description:(.*?)(?=^[A-Za-z_-]+:|\Z)", fm.group(1), re.S | re.M).group(1).replace(">", "", 1).split())  # type: ignore[union-attr]
+        assert "Use when" in desc and "Do not use" in desc and len(desc) <= 1024, (sm, len(desc))
+        assert len(txt.splitlines()) <= 160, f"{sm} exceeds the 160-line skill budget"
+    for name in MEDIA_SKILLS:  # each media skill names the other two as the place for out-of-scope requests
+        desc = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8").split("---\n")[1]
+        assert all(f"(use {other})" in " ".join(desc.split()) for other in MEDIA_SKILLS if other != name), name
+    # Patterns are assembled from fragments so that this file passes its own (and any external) leak scan
     personal_path = re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+")
-    private_host = re.compile(r"bt-lab-|ts\.bin\.tl")
+    private_host = re.compile("bt-" "lab-|ts" r"\.bin\.tl")
+    stale_model = re.compile("gemini-" r"2\.5|gemini-" r"3\.5|gpt-" "4o|opus-" r"4\.8")
+    stale_tool = re.compile(r"lecture-media\.py|media-notes\.py|analyze-video\.py|\.agents/scripts/transcribe")
     for p in REPO.rglob("*"):
         if ".git" in p.parts: continue
         assert p.name != "__pycache__" and p.suffix != ".pyc", f"bytecode in repo: {p}"
         if p.is_file():
             content = p.read_text(encoding="utf-8", errors="ignore")
-            assert not personal_path.search(content), f"hardcoded home path in {p}"
-            if p != REPO / "tests/test-all.sh":
-                assert not private_host.search(content), f"private host leak in {p}"
-                assert "lecture-media.py" not in content, f"stale lecture-media.py ref in {p}"
-    ok("repo hygiene: take-notes/media-notes present, skill frontmatter valid, zero leaks/stale refs/__pycache__")
+            for label, pat in (("hardcoded home path", personal_path), ("private host", private_host), ("stale model", stale_model)):
+                assert not pat.search(content), f"{label} in {p}: {pat.search(content).group(0)}"  # type: ignore[union-attr]
+            if p != REPO / "tests/test-all.sh":  # the suite itself names the old tools to prove they are pruned
+                assert not stale_tool.search(content), f"stale tool reference in {p}: {stale_tool.search(content).group(0)}"  # type: ignore[union-attr]
+    ok("repo hygiene: prompts & skills valid (frontmatter, triggers, 160-line budget), zero leaks/stale refs/__pycache__")
 
 
 def main() -> int:
-    print(f"occams-agentic v2.1 hermetic tests — sandbox: {TMP}")
+    print(f"occams-agentic v2.2 hermetic tests — sandbox: {TMP}")
     try:
         test_bootstrap()
+        test_prompts()
         test_project_init()
         test_wiki_lint()
-        test_media_notes()
-        test_analyze_video()
+        test_media_probe()
+        test_media_scenes()
+        test_media_clip()
+        test_media_fuse()
+        test_media_analyze()
         test_transcribe()
+        test_standalone_skills()
+        test_skill_bundles()
+        test_real_repo_install()
         test_repo_hygiene()
         print(f"\nALL {CASES} CASES PASSED")
         return 0
