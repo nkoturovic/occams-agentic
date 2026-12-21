@@ -35,9 +35,18 @@ def slugify(name: str) -> str:
     return re.sub(r"-+", "-", "".join(kept)).strip("-") or "project"
 
 
-def resolve_agents_home() -> Path:
-    raw = os.environ.get("AGENTS_HOME")
-    return Path(raw).expanduser().resolve() if raw else (Path.home() / ".agents").resolve()
+def unwritable(ch: str) -> bool:
+    """Control characters, line separators, and undecodable bytes: a one-line Markdown entry cannot hold them."""
+    return unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp")
+
+
+def resolve_agents_home() -> tuple[Path, str | None]:
+    """(AGENTS_HOME, what is wrong with it). As in bootstrap.sh, it must not be a symlink or be reached through one below $HOME."""
+    raw = os.path.expanduser(os.environ.get("AGENTS_HOME") or str(Path.home() / ".agents"))
+    given, real, home = os.path.abspath(raw), os.path.realpath(raw), str(Path.home())
+    linked = os.path.islink(given) or real != os.path.realpath(given) or any(
+        given.startswith(b + os.sep) and real != os.path.realpath(b) + given[len(b):] for b in {os.path.abspath(home), os.path.realpath(home)})
+    return Path(real), f"AGENTS_HOME ({given}) is a symlink or is reached through one: refusing to follow it to {real}" if linked else None
 
 
 def legacy_or_tracked_agents(project_path: Path) -> str | None:
@@ -53,13 +62,38 @@ def legacy_or_tracked_agents(project_path: Path) -> str | None:
     return None
 
 
-def other_owner(page: Path, project_path: Path) -> str | None:
-    """The path of a different project on this machine that the wiki page already describes."""
-    text = page.read_text(encoding="utf-8", errors="ignore") if page.is_file() else ""
-    if m := re.search(r"^-\s*\*{0,2}Path:?\*{0,2}:?\s*`([^`]+)`\s*$", text, flags=re.MULTILINE):
-        owner = os.path.expanduser(m.group(1))
-        if os.path.exists(owner) and Path(owner).resolve() != project_path: return owner
+def recorded_path(page: Path) -> str | None:
+    """What the `- Path:` line of a wiki page says, made canonical when it is a path. Any other text still means the page is spoken for."""
+    text = page.read_text(encoding="utf-8", errors="ignore")
+    for m in re.finditer(r"^-[ \t]*\*{0,2}Path(:?)\*{0,2}(:?)[ \t]*(\S[^\n]*)$", text, flags=re.MULTILINE):
+        quoted = re.match(r"`([^`]+)`(?!\S)", m.group(3))
+        if quoted or m.group(1) or m.group(2):
+            value = os.path.expanduser(quoted.group(1) if quoted else m.group(3).strip())
+            return os.path.realpath(value) if os.path.isabs(value) and "\0" not in value else value
     return None
+
+
+def describes(page: Path, project_path: Path) -> bool:
+    owner = recorded_path(page)
+    return bool(owner) and os.path.isabs(owner) and (owner == str(project_path) or os.path.exists(owner) and os.path.samefile(owner, project_path))
+
+
+def own_page(page: Path, project_path: Path) -> Path | None:
+    """The page that already records this project, under whatever name an earlier version gave it; `page` itself wins."""
+    others = [p for p in sorted(page.parent.glob("*.md")) if p != page and not p.name.startswith((".", "_"))]
+    return next((p for p in (page, *others) if p.is_file() and not p.is_symlink() and describes(p, project_path)), None)
+
+
+def name_taken(wiki_root: Path, slug: str) -> str | None:
+    """The vault page a bare [[slug]] would also match: links go by file name, whatever the directory, and Obsidian ignores case."""
+    names = {"index": "index.md", "log": "log.md", "overview": "overview.md", "agents": "AGENTS.md"}  # every vault has these, or will
+    for dp, dirs, files in os.walk(wiki_root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and (Path(dp) != wiki_root or d != "raw"))
+        for fn in sorted(files):
+            if fn.endswith(".md") and not fn.startswith("_"):
+                stem = unicodedata.normalize("NFC", fn.removesuffix(".md")).lower()  # as slugify() does
+                names.setdefault(stem, (Path(dp) / fn).relative_to(wiki_root).as_posix())
+    return names.get(slug)
 
 
 def project_page_text(slug: str, name: str, path: Path, local: bool) -> str:
@@ -125,15 +159,10 @@ def update_gitignore(project_path: Path, dry_run: bool) -> bool:
 
 
 def validate_targets(project_path: Path, wiki_root: Path, page: Path, local: bool) -> str | None:
-    if (wiki_root.is_symlink() and not wiki_root.exists()) or (wiki_root.exists() and not wiki_root.is_dir()):
-        return f"invalid wiki root: {wiki_root}"
-    if page.parent.is_symlink() or (page.parent.exists() and not page.parent.is_dir()):
-        return f"refusing to use symlink or non-directory: {page.parent}"
-    if page.is_symlink() and not page.exists():
-        return f"refusing to follow dangling symlink: {page}"
-    if page.exists() and not page.is_file():
-        return f"refusing to use non-regular file: {page}"
-    for wf in (wiki_root / "index.md", wiki_root / "log.md"):
+    for d in (wiki_root, page.parent):
+        if d.is_symlink() or (d.exists() and not d.is_dir()):
+            return f"refusing to use symlink or non-directory: {d}"
+    for wf in (page, wiki_root / "index.md", wiki_root / "log.md"):
         if wf.is_symlink() or (wf.exists() and not wf.is_file()):
             return f"refusing to write symlink or non-regular file: {wf}"
     if local:
@@ -166,12 +195,17 @@ def main() -> int:
     project_path = Path(args.project_path).expanduser().resolve()
     if not project_path.is_dir():
         print(f"[ERROR] Invalid project path: {project_path}", file=sys.stderr); return 1
-    agents_home = resolve_agents_home()
+    if any(ch == "`" or unwritable(ch) for ch in str(project_path)):
+        print(f"[ERROR] A wiki page cannot record this path (it contains a backtick, a line break, or another control character): {str(project_path)!r}", file=sys.stderr)
+        return 1
+    agents_home, linked = resolve_agents_home()
+    if linked:
+        print(f"[ERROR] {linked}", file=sys.stderr); return 1
     if project_path in (Path("/"), Path.home().resolve(), agents_home):
         print(f"[ERROR] Refusing to initialize project at protected path: {project_path}", file=sys.stderr); return 1
 
     raw_name = args.name if args.name is not None else project_path.name
-    if not raw_name.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_name):
+    if not raw_name.strip() or any(map(unwritable, raw_name)):
         print(f"[ERROR] Invalid project name (empty or contains control characters): {raw_name!r}", file=sys.stderr); return 1
     name = raw_name.strip()
     slug, wiki_root, actions = slugify(name), agents_home / "wiki", []
@@ -182,8 +216,16 @@ def main() -> int:
     if not args.no_local and (reason := legacy_or_tracked_agents(project_path)):
         print(f"[ERROR] Refusing to modify tracked or legacy-frozen .agents/ in {project_path} ({reason}); use --no-local for global wiki only", file=sys.stderr)
         return 1
-    if owner := other_owner(page, project_path):
-        print(f"[ERROR] projects/{slug}.md already describes {owner}; pass --name to give this project its own page", file=sys.stderr); return 1
+    try:
+        if own := own_page(page, project_path):
+            slug, page = own.name.removesuffix(".md"), own
+        elif page.exists() and (owner := recorded_path(page)):
+            print(f"[ERROR] projects/{slug}.md already describes {owner}, not {project_path}. If this is that project, moved, correct the page's Path line; "
+                  "if not, pass --name to give this project its own page", file=sys.stderr); return 1
+        elif not page.exists() and (other := name_taken(wiki_root, slug)):
+            print(f"[ERROR] [[{slug}]] would match both projects/{slug}.md and {other}; pass --name to give this project's page another name", file=sys.stderr); return 1
+    except OSError as e:
+        print(f"[ERROR] Cannot read the wiki: {e}", file=sys.stderr); return 1
 
     if not os.path.lexists(page):
         actions.append(f"create global wiki page: {page}")

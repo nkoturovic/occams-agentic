@@ -708,6 +708,170 @@ def test_harness_registry() -> None:
     ok("bootstrap harness registry: user-defined harness (instructions, prompts, skill links), null/opt-in/copy, safe failures, uninstall and dropped files unwire only their own")
 
 
+def removal_plan(out: str) -> list[str]:
+    """The lines of a run that say what it removes, backs up, keeps, or warns about, and its totals; backup stamps blanked."""
+    return [re.sub(r"\d{8}T\d{6}Z(-\d+)?", "STAMP", ln) for ln in out.splitlines() if ln.startswith(("PRUNE", "BACKUP", "  rmdir", "KEEP", "WARN", "Planned"))]
+
+
+def test_harness_ownership() -> None:
+    """Only what the manifest records bootstrap placing in a harness is ever taken back."""
+    prompt = lambda name: f"---\ndescription: {name}\n---\nbody\n"
+
+    def fixture(name: str, prompts: tuple[str, ...] = ("gone", "kept"), dirs: tuple[str, ...] = (".claude/commands", ".claude/skills", ".octet/prompts", ".codex")):
+        case, src, home, ah = new_case(name)
+        (src / "prompts").mkdir()
+        for p in prompts: (src / f"prompts/{p}.md").write_text(prompt(p))
+        for d in dirs: (home / d).mkdir(parents=True)
+        return case, src, home, ah
+
+    def drop(src: Path) -> None:
+        (src / "prompts/gone.md").unlink(); shutil.rmtree(src / "skills/alpha")
+
+    # Links made by hand in an opt-in harness, and copies that were there before bootstrap and reported as SKIP, outlive both
+    # an update that drops their source and --uninstall, --with claude or not; what bootstrap placed beside them goes
+    _, src, home, ah = fixture("own-manual", ("gone", "kept", "wired"))
+    cl, ox = home / ".claude", home / ".octet"
+    (ox / "prompts/gone.md").write_text(prompt("gone")); shutil.copy2(src / "AGENTS.md", ox / "AGENTS.md")
+    assert "SKIP: Octet prompt" in bs(src, home, ah, "--no-wiki")
+    by_hand = {cl / "CLAUDE.md": ah / "AGENTS.md", cl / "commands/gone.md": ah / "prompts/gone.md", cl / "skills/alpha": ah / "skills/alpha"}
+    for link, aim in by_hand.items(): os.symlink(aim, link)
+    assert "SKIP: Claude Code" in bs(src, home, ah, "--no-wiki", "--with", "claude")
+    assert manifest(ah)["wired"] == {
+        ".claude/commands/kept.md": "link:prompts/kept.md", ".claude/commands/wired.md": "link:prompts/wired.md", ".claude/skills/beta": "link:skills/beta",
+        ".codex/AGENTS.md": "link:AGENTS.md", ".octet/prompts/kept.md": "copy:prompts/kept.md", ".octet/prompts/wired.md": "copy:prompts/wired.md"}
+    drop(src); (src / "prompts/wired.md").unlink()
+    snap = snapshot(home)
+    plan = bs(src, home, ah, "--no-wiki", "--dry-run")
+    assert snapshot(home) == snap
+    out = bs(src, home, ah, "--no-wiki")
+    assert removal_plan(plan) == removal_plan(out), (removal_plan(plan), removal_plan(out))
+    assert sorted(ln for ln in out.splitlines() if ln.startswith("PRUNE: harness")) == [f"PRUNE: harness copy {ox}/prompts/wired.md", f"PRUNE: harness link {cl}/commands/wired.md"], out
+    assert all(link.is_symlink() for link in by_hand) and (ox / "prompts/gone.md").read_text() == prompt("gone")
+    assert all(f"KEEP: harness {kind} {p} (" in out for kind, p in (("link", cl / "commands/gone.md"), ("link", cl / "skills/alpha"), ("copy", ox / "prompts/gone.md"))), out
+    (src / "AGENTS.md").write_text("fixture AGENTS.md v2\n")  # an update refreshes the unedited copy in place, which does not make it bootstrap's
+    bs(src, home, ah, "--no-wiki")
+    assert (ox / "AGENTS.md").read_text() == "fixture AGENTS.md v2\n" and ".octet/AGENTS.md" not in manifest(ah)["wired"]
+    plan = bs(src, home, ah, "--uninstall", "--claude", "--dry-run")
+    assert f"KEEP: harness link {cl}/CLAUDE.md (" in plan and f"KEEP: harness copy {ox}/AGENTS.md (" in plan and f"REMOVE: link {cl}/CLAUDE.md" not in plan, plan
+    bs(src, home, ah, "--uninstall", "--claude")
+    assert all(link.is_symlink() for link in by_hand) and (ox / "AGENTS.md").is_file() and (ox / "prompts/gone.md").is_file()
+    assert not any(os.path.lexists(p) for p in (cl / "commands/kept.md", cl / "skills/beta", home / ".codex/AGENTS.md", ox / "prompts/kept.md"))
+
+    # A manifest older than the record proves nothing: a dropped file and --uninstall leave every harness entry, and say so
+    _, src, home, ah = fixture("own-legacy")
+    bs(src, home, ah, "--no-wiki", "--with", "claude")
+    mf = manifest(ah); wired_before = mf.pop("wired"); (ah / ".occams-agentic/manifest.json").write_text(json.dumps(mf))
+    entries = [home / rel for rel in wired_before]
+    drop(src)
+    out = bs(src, home, ah, "--no-wiki")
+    assert "NOTICE" not in out and "PRUNE: prompts/gone.md" in out and "PRUNE: harness" not in out, out
+    assert manifest(ah)["wired"] == {} and all(os.path.lexists(p) for p in entries) and f"KEEP: harness link {home}/.claude/commands/gone.md (" in out
+    out = bs(src, home, ah, "--uninstall")
+    assert "removed harness" not in out and all(os.path.lexists(p) for p in entries) and f"KEEP: harness link {home}/.codex/AGENTS.md (" in out
+
+    # The record survives runs that do not touch the harness, and lapses for an entry somebody removed or replaced in between
+    _, src, home, ah = fixture("own-lapse", ("gone", "kept", "relinked", "retyped"))
+    bs(src, home, ah, "--no-wiki", "--with", "claude")
+    cmds = home / ".claude/commands"
+    (cmds / "relinked.md").unlink()
+    (cmds / "retyped.md").unlink(); (cmds / "retyped.md").write_text(prompt("retyped"))  # a regular file now, though identical
+    bs(src, home, ah, "--no-wiki", "--no-harness"); bs(src, home, ah, "--no-wiki")
+    assert ".claude/commands/gone.md" in manifest(ah)["wired"] and not {".claude/commands/relinked.md", ".claude/commands/retyped.md"} & set(manifest(ah)["wired"])
+    os.symlink(ah / "prompts/relinked.md", cmds / "relinked.md")
+    drop(src); (src / "prompts/relinked.md").unlink(); (src / "prompts/retyped.md").unlink()
+    bs(src, home, ah, "--no-wiki")
+    assert not os.path.lexists(cmds / "gone.md") and (cmds / "relinked.md").is_symlink() and (cmds / "retyped.md").read_text() == prompt("retyped")
+
+    # A record is a list of paths to delete, so a malformed one voids the manifest: nothing is pruned, --uninstall refuses
+    _, src, home, ah = fixture("own-hostile")
+    bs(src, home, ah, "--no-wiki")
+    good, mp = manifest(ah), ah / ".occams-agentic/manifest.json"
+    os.symlink(ah / "AGENTS.md", home / "outside"); drop(src)
+    for bad in ({"../outside": "link:AGENTS.md"}, {"outside": "link:AGENTS.md"}, {"/abs/x": "link:AGENTS.md"}, {".codex//AGENTS.md": "link:AGENTS.md"},
+                {".codex/AGENTS.md": "AGENTS.md"}, {".codex/AGENTS.md": "link:wiki/index.md"}, {".codex/AGENTS.md": None}, [".codex/AGENTS.md"], None):
+        mp.write_text(json.dumps({**good, "wired": bad}))
+        assert "manifest is corrupt" in bs(src, home, ah, "--uninstall", expect_ok=False), bad
+        out = bs(src, home, ah, "--no-wiki")
+        assert "nothing will be pruned" in out and "PRUNE:" not in out and (home / "outside").is_symlink() and (home / ".codex/AGENTS.md").is_symlink(), (bad, out)
+
+    # A dry run foresees every removal, also when a managed file was replaced with a symlink before it was dropped
+    case, src, home, ah = fixture("own-parity", ("gone", "kept", "edited"), (".claude", ".octet", ".pi/agent"))
+    (src / "skills/beta/sub").mkdir(); (src / "skills/beta/sub/x.md").write_text("x\n")
+    bs(src, home, ah, "--no-wiki", "--with", "claude")
+    (case / "mine.md").write_text("mine\n")
+    for p in ("gone", "kept"): (ah / f"prompts/{p}.md").unlink(); os.symlink(case / "mine.md", ah / f"prompts/{p}.md")
+    with (ah / "prompts/edited.md").open("a") as fh: fh.write("edit\n")
+    (ah / "skills/beta/sub/stray.txt").write_text("stray\n")
+    drop(src); (src / "prompts/edited.md").unlink(); shutil.rmtree(src / "skills/beta/sub")
+    before = snapshot(home)
+    plan = bs(src, home, ah, "--no-wiki", "--dry-run")
+    assert snapshot(home) == before
+    links = {p for p in home.rglob("*") if p.is_symlink() and ah not in p.parents}
+    out = bs(src, home, ah, "--no-wiki")
+    assert removal_plan(plan) == removal_plan(out), "\n".join([*removal_plan(plan), "--- real:", *removal_plan(out)])
+    assert "PRUNE: prompts/gone.md (symlink; link removed, target untouched)" in plan and "  rmdir: skills/alpha/nested/ (empty)" in plan and "WARN: retained skills/beta/sub/" in plan
+    went = {p for p in links if not os.path.lexists(p)}
+    assert went == {home / rel for rel in (".claude/commands/gone.md", ".claude/commands/edited.md", ".claude/skills/alpha", ".pi/agent/prompts/gone.md", ".pi/agent/prompts/edited.md")}
+    assert all(f"PRUNE: harness link {p}" in plan for p in went) and (case / "mine.md").read_text() == "mine\n"
+
+    # Two registry entries that share a directory: each entry in it is planned, and removed, once
+    for legacy in (False, True):
+        _, src, home, ah = fixture(f"own-shared-{legacy}", dirs=(".shared",)); ah.mkdir()
+        entry = {"dir": ".shared", "instructions": "RULES.md", "prompts": "cmds", "skills": "skills"}
+        (ah / "harnesses.json").write_text(json.dumps({"one": entry, "two": entry}))
+        bs(src, home, ah, "--no-wiki")
+        if legacy: mf = manifest(ah); del mf["wired"]; (ah / ".occams-agentic/manifest.json").write_text(json.dumps(mf))
+        drop(src)
+        plan = bs(src, home, ah, "--no-wiki", "--dry-run")
+        out = bs(src, home, ah, "--no-wiki")
+        verb = "KEEP" if legacy else "PRUNE"
+        assert removal_plan(plan) == removal_plan(out) and all(out.count(f"{verb}: harness link {home}/.shared/{rel}") == 1 for rel in ("cmds/gone.md", "skills/alpha")), out
+        assert os.path.lexists(home / ".shared/skills/alpha") == legacy
+        plan = bs(src, home, ah, "--uninstall", "--dry-run")
+        assert all(plan.count(f"{home}/.shared/{rel}") == 1 for rel in ("RULES.md", "cmds/kept.md", "skills/beta")), plan
+        assert "WARNING" not in bs(src, home, ah, "--uninstall") and os.path.lexists(home / ".shared/RULES.md") == legacy
+    ok("bootstrap harness ownership: manual links and pre-existing copies kept, legacy and hostile records, lapsed entries, dry run equals real run, shared directories")
+
+
+def test_symlinked_home() -> None:
+    """A symlinked ~/.agents would let bootstrap and project-init.py write wherever it leads, such as into ~/.claude."""
+    pi = [sys.executable, "-B", str(REPO / "scripts/project-init.py"), "--project-path"]
+    case, src, home, ah = new_case("symlinked-home")
+    cl, proj = home / ".claude", case / "proj"; proj.mkdir()
+    (cl / "skills/alpha").mkdir(parents=True); (cl / "skills/alpha/SKILL.md").write_text("theirs\n"); (cl / "AGENTS.md").write_text("theirs\n")
+    os.symlink(cl, ah)
+    os.symlink(cl, home / "via"); os.symlink(cl / "skills", home / "via-skills")
+    before = snapshot(case)
+    for where in (ah, f"{ah}/", "~/.agents", home / "via/agents", home / "via-skills/../agents"):
+        for args in ([], ["--dry-run"], ["--force", "--claude"], ["--uninstall"]):
+            out = bs(src, home, where, *args, expect_ok=False)
+            assert "is a symlink or is reached through one" in out and "Traceback" not in out, (where, args, out)
+        r = run(pi + [str(proj)], env=clean_env(HOME=str(home), AGENTS_HOME=str(where)))
+        assert r.returncode != 0 and "is a symlink or is reached through one" in r.stderr, (where, r.stderr)
+    r = run(["bash", str(src / "bin/bootstrap.sh")], env=clean_env(HOME=str(home), AGENTS_HOME=None))
+    assert r.returncode != 0 and "is a symlink" in r.stderr and snapshot(case) == before
+    ah.unlink(); os.symlink(case / "nowhere", ah)
+    assert "is a symlink" in bs(src, home, ah, expect_ok=False) and not (case / "nowhere").exists()
+    # Links above the home directory or a custom location belong to the system (/var on macOS, /home elsewhere): not refused
+    ah.unlink(); (home / ".codex").mkdir()
+    os.symlink(case, TMP / "alias")
+    via = TMP / "alias/home"
+    bs(src, via, via / ".agents", "--no-wiki"); bs(src, via, ah, "--no-wiki"); bs(src, home, TMP / "alias/custom", "--no-wiki")
+    assert os.path.realpath(home / ".codex/AGENTS.md") == str(ah / "AGENTS.md") and (case / "custom/AGENTS.md").is_file()
+    assert run(pi + [str(proj), "--no-local"], env=clean_env(HOME=str(via), AGENTS_HOME=None)).returncode == 0 and (ah / "wiki/projects/proj.md").is_file()
+    assert "removed harness link" in bs(src, via, via / ".agents", "--uninstall") and not os.path.lexists(home / ".codex/AGENTS.md")
+    # Inside the vault too: a symlinked wiki, projects directory, or page is refused before anything is read or written
+    ext = case / "ext"; (ext / "projects").mkdir(parents=True); (ext / "projects/proj.md").write_text(f"- Path: `{proj}`\n")
+    env = clean_env(HOME=str(home), AGENTS_HOME=str(ah))
+    for link, aim in ((ah / "wiki", ext), (ah / "wiki/projects", ext / "projects"), (ah / "wiki/projects/proj.md", ext / "projects/proj.md")):
+        shutil.rmtree(ah / "wiki", ignore_errors=True); link.parent.mkdir(parents=True, exist_ok=True); os.symlink(aim, link)
+        before = snapshot(case)
+        r = run(pi + [str(proj)], env=env)
+        assert r.returncode != 0 and str(link) in r.stderr and "symlink" in r.stderr and snapshot(case) == before, (link, r.stderr)
+        link.unlink()
+    ok("symlinked roots: ~/.agents, a link below $HOME, the wiki, projects/, or a page is refused with nothing written; links above them are fine")
+
+
 def test_project_init() -> None:
     case = TMP / "project-init"
     home, ah, proj = case / "home", case / "home/.agents", case / "my-app"
@@ -758,20 +922,66 @@ def test_project_init() -> None:
     assert 'summary: "Working memory for Quoted \\"App\\""' in (ah / "wiki/projects/quoted-app.md").read_text()
     assert run(pi + ["--project-path", str(qproj), "--name", "Bad\nName", "--no-local"], env=env).returncode != 0
     assert run(pi + ["--project-path", str(qproj), "--name", "   ", "--no-local"], env=env).returncode != 0
-    # A page belongs to one project: a second one of the same name is refused before anything is written, --name gives it its own
-    # page, and a page whose project is not on this machine (it moved, or the wiki is shared) does not stand in the way
+    # A page belongs to one project: a second one of the same name is refused before anything is written, and --name gives it
+    # its own page
     twin = case / "elsewhere/my-app"; twin.mkdir(parents=True)
     r_twin = run(pi + ["--project-path", str(twin)], env=env)
     assert r_twin.returncode != 0 and str(proj) in r_twin.stderr and "--name" in r_twin.stderr and list(twin.iterdir()) == []
     assert run(pi + ["--project-path", str(twin), "--name", "My App Two", "--quiet"], env=env).returncode == 0
     assert "projects/my-app-two.md" in (twin / "AGENTS.md").read_text() and f"- Path: `{twin}`" in (ah / "wiki/projects/my-app-two.md").read_text()
+    # That holds when the recorded project is gone, moved or on another machine: only its owner can tell, by correcting the
+    # Path line, however it is written
     moved = case / "moved/quoted-app"; moved.mkdir(parents=True); shutil.rmtree(qproj)
-    assert run(pi + ["--project-path", str(moved), "--no-local", "--quiet"], env=env).returncode == 0
+    qpage = ah / "wiki/projects/quoted-app.md"
+    for line in (f"- Path: `{qproj}`", f"- **Path:** `{qproj}`", f"- Path: {qproj}", f"- Path: `{qproj}` (main checkout)", f"- Path: `{moved}`x`"):
+        qpage.write_text(re.sub(r"^- .*Path.*$", lambda _: line, qpage.read_text(), count=1, flags=re.M))
+        before = snapshot(case)
+        r = run(pi + ["--project-path", str(moved)], env=env)
+        assert r.returncode != 0 and "--name" in r.stderr and "Path line" in r.stderr and "Traceback" not in r.stderr and snapshot(case) == before, (line, r.stderr)
+    for line in (f"- Path: {moved}", f"- Path: `{moved}` (main checkout)", f"- Path: `{moved}`"):
+        qpage.write_text(re.sub(r"^- .*Path.*$", lambda _: line, qpage.read_text(), count=1, flags=re.M))
+        assert run(pi + ["--project-path", str(moved), "--no-local", "--quiet"], env=env).returncode == 0, line
+    # A path that a one-line Markdown entry cannot hold is refused before anything is written
+    odd = [case / name for name in ("back`tick", "new\nline", "bell\x07", "next\u0085line", "line\u2028sep")]
+    with contextlib.suppress(OSError): os.mkdir(os.fsencode(case) + b"/latin-\xe9"); odd.append(Path(os.fsdecode(os.fsencode(case) + b"/latin-\xe9")))
+    for p in odd: p.mkdir(exist_ok=True)
+    before = snapshot(ah)
+    for p in odd:
+        for extra in ([], ["--no-local"], ["--name", "plain"]):
+            r = subprocess.run([*pi, "--project-path", os.fsencode(p), *extra], env=env, capture_output=True, text=True, errors="replace")
+            assert r.returncode != 0 and "cannot record this path" in r.stderr and "Traceback" not in r.stderr and not os.listdir(p), (p, extra, r.stderr)
+    assert snapshot(ah) == before
+    for p in odd: p.rmdir()
     # Names in any script keep their letters, so two of them never share a page
     for pname, slug in (("Мој пројекат", "мој-пројекат"), ("数据 工具", "数据-工具"), ("U\u0308berblick_2", "überblick-2")):
         (case / pname).mkdir()
         assert run(pi + ["--project-path", str(case / pname), "--no-local", "--quiet"], env=env).returncode == 0
         assert (ah / f"wiki/projects/{slug}.md").is_file() and f"[[{slug}]]" in (ah / "wiki/index.md").read_text(encoding="utf-8"), slug
+    # A project that an earlier version filed under another name keeps that page: no second one, no second index line
+    han = case / "数据"; han.mkdir()
+    assert run(pi + ["--project-path", str(han), "--name", "project", "--quiet"], env=env).returncode == 0  # what "数据" used to collapse to
+    before = snapshot(ah / "wiki"), (han / "AGENTS.md").read_text()
+    for extra in ([], ["--name", "Data"]):
+        r = run(pi + ["--project-path", str(han), *extra], env=env)
+        assert r.returncode == 0 and "Nothing to change" in r.stdout and "(project)" in r.stdout, r.stdout + r.stderr
+    assert (snapshot(ah / "wiki"), (han / "AGENTS.md").read_text()) == before and not (ah / "wiki/projects/数据.md").exists() and "projects/project.md" in before[1]
+    shutil.rmtree(han / ".agents"); (han / "AGENTS.md").unlink()  # local files that are made again point to the page in use
+    assert run(pi + ["--project-path", str(han), "--quiet"], env=env).returncode == 0 and "projects/project.md" in (han / "AGENTS.md").read_text()
+    # A name that the vault already uses in another place would make its [[link]] ambiguous
+    (ah / "wiki/concepts").mkdir(exist_ok=True)
+    (ah / "wiki/concepts/Shared-Topic.md").write_text("---\ntype: concept\ncreated: 2026-01-01\nupdated: 2026-01-01\n---\n# T\n\n## Related\n- [[overview]]\n")
+    with (ah / "wiki/index.md").open("a") as fh: fh.write("\n- [[Shared-Topic]] — t\n")
+    lint_now = lambda: json.loads(run([sys.executable, "-B", str(REPO / "scripts/wiki-lint.py"), "--json"], env=env).stdout)["findings"]
+    lint_before = lint_now()
+    for taken, where in (("overview", "overview.md"), ("index", "index.md"), ("log", "log.md"), ("Agents", "AGENTS.md"), ("shared topic", "concepts/Shared-Topic.md")):
+        clash = case / "clash" / taken; clash.mkdir(parents=True)
+        before = snapshot(case)
+        r = run(pi + ["--project-path", str(clash)], env=env)
+        assert r.returncode != 0 and where in r.stderr and "--name" in r.stderr and snapshot(case) == before, (taken, r.stderr)
+        assert run(pi + ["--project-path", str(clash), "--name", f"{taken} app", "--quiet"], env=env).returncode == 0, taken
+    assert not [f for f in lint_now() if f not in lint_before], lint_now()
+    bare = clean_env(HOME=str(home), AGENTS_HOME=str(case / "no-vault"))  # the root pages of a vault that has yet to be made count as well
+    assert run(pi + ["--project-path", str(case / "clash/log"), "--no-local"], env=bare).returncode != 0 and not (case / "no-vault").exists()
     # What the tool writes follows the schema it installs: the log operation is a listed one, the page ends as pages must
     schema = (REPO / "wiki-template/AGENTS.md").read_text(encoding="utf-8")
     ops = set(re.findall(r"^## \[[^\]]*\] (\S+) \|", (ah / "wiki/log.md").read_text(encoding="utf-8"), re.M))
@@ -816,7 +1026,7 @@ def test_project_init() -> None:
     dp_proj = case / "dangling-page"; dp_proj.mkdir()
     assert run(pi + ["--project-path", str(dp_proj), "--no-local"], env=env).returncode != 0 and not dangling_tgt.exists()
     dangling_page.unlink()
-    ok("project-init.py: guards, legacy-frozen & git-tracked refusal, --dry-run, --no-local, dedup, escaping, one page per project, names in any script, index regex, symlink refusal, wiki-lint 0/0")
+    ok("project-init.py: guards, legacy-frozen & git-tracked refusal, --dry-run, --no-local, dedup, escaping, one page per project (moved, renamed, or refused), unrecordable paths, taken names, names in any script, index regex, symlink refusal, wiki-lint 0/0")
 
 
 def test_wiki_lint() -> None:
@@ -1895,12 +2105,54 @@ def test_subs() -> None:
                                              "3\n00:00:08,000 --> 00:00:09,000\nafter a pause.\n\n")
     assert run(SP + ["script", str(sc), "--out", str(d / "voice2.srt"), "--max-chars", "10"]).returncode == 0 and (d / "voice2.srt").read_text().count("-->") == 4
     # A sentence ends at the full stop of any script, with or without a closing quote; split and script agree on it
-    said = ("こんにちは。", "« Vraiment ? »", "„Gut.“", 'He said "no."', "كيف حالك؟", "ठीक है।", "no stop here", "so it goes on.")
+    ends = ("こんにちは。", "« Vraiment ? »", "„Gut.“", 'He said "no."', "كيف حالك؟", "ठीक है।", "（完了。）", "（结束！）", "समाप्त॥", "ရပြီ။", "【終わり。】", "《完。》", "「『はい。』」",
+            "“‘No.’”", "»Gut.«", "［完了？］")
+    said = (*ends, "no stop here", "so it goes on.")
     (d / "stops.srt").write_text("".join(f"{i}\n00:00:{2 * i:02d},000 --> 00:00:{2 * i + 2:02d},000\n{t}\n\n" for i, t in enumerate(said, 1)), encoding="utf-8")
     assert run(SP + ["script", str(d / "stops.srt"), "--out", str(d / "stops.voice.srt")]).returncode == 0
-    assert re.findall(r"-->.*\n(.+)\n", (d / "stops.voice.srt").read_text(encoding="utf-8")) == [*said[:6], "no stop here so it goes on."]
+    assert re.findall(r"-->.*\n(.+)\n", (d / "stops.voice.srt").read_text(encoding="utf-8")) == [*ends, "no stop here so it goes on."]
     r = run(SP + ["split", str(d / "stops.srt"), "--out", str(d / "stops"), "--cues", "1"])
-    assert [ln.split("cues ")[1].strip() for ln in r.stdout.splitlines()] == ["1-1", "2-2", "3-3", "4-4", "5-5", "6-6", "7-8"], r.stdout + r.stderr
+    assert [ln.split("cues ")[1].strip() for ln in r.stdout.splitlines()] == [*(f"{i}-{i}" for i in range(1, len(ends) + 1)), f"{len(ends) + 1}-{len(said)}"], r.stdout + r.stderr
+    # No command writes through a link: an output that is a symlink, a directory, or another name of an input is refused with
+    # every file as it was, before any work is done
+    g = d / "guard"; gw2 = g / "w"; gw2.mkdir(parents=True)
+    gs, ran = g / "talk.srt", g / "tts-ran"
+    gs.write_text(sc.read_text()); (g / "brief.json").write_text("{}"); (g / "other.srt").write_text("other\n"); (g / "a-dir").mkdir()
+    (gw2 / "01.en.txt").write_text("".join(f"{i}| line {i}\n" for i in range(1, 5)))
+    os.symlink(gs, g / "sym.srt"); os.symlink(g / "other.srt", g / "sym-other.srt"); os.symlink(g / "never.srt", g / "dangling.srt"); os.link(gs, g / "hard.srt")
+    os.link(g / "brief.json", g / "hard-brief.json"); os.link(gw2 / "01.en.txt", g / "hard-passage.txt")
+    commands = {"join": ["join", str(gs), "--from", str(gw2), "--lang", "en"], "script": ["script", str(gs)], "translit": ["translit", str(gs), "--to", "latin"],
+                "speak": ["speak", str(gs), "--tts", f"touch {ran} {{out}}"], "speak --media": ["speak", str(g / "other.srt"), "--media", str(gs), "--tts", f"touch {ran} {{out}}"]}
+    (g / "other.srt").write_text(sc.read_text())
+    before = snapshot(g)
+    for name, args in commands.items():
+        for out_name, tok in (("sym.srt", "symlink"), ("sym-other.srt", "symlink"), ("dangling.srt", "symlink"), ("a-dir", "directory"), ("hard.srt", "must differ"), ("talk.srt", "must differ")):
+            r = run(SP + args + ["--out", str(g / out_name)], env=with_bin(b))
+            assert r.returncode != 0 and tok in r.stderr and "Traceback" not in r.stderr and snapshot(g) == before, (name, out_name, r.stderr)
+    for args, out_name in ((commands["join"] + ["--brief", str(g / "brief.json")], "hard-brief.json"), (commands["script"] + ["--brief", str(g / "brief.json")], "hard-brief.json"),
+                           (commands["join"], "hard-passage.txt")):
+        r = run(SP + args + ["--out", str(g / out_name)])
+        assert r.returncode != 0 and "must differ" in r.stderr and snapshot(g) == before, (args, r.stderr)
+    os.symlink(gs, g / "talk.en.srt")  # the default name of join
+    r = run(SP + commands["join"])
+    assert r.returncode != 0 and "symlink" in r.stderr and gs.read_text() == sc.read_text()
+    # split empties its directory of old passages first: every name it deletes or writes is checked before that
+    for i, (name, make) in enumerate((("index.json", os.symlink), ("index.json", os.link), ("01.txt", os.symlink), ("01.txt", os.link), ("07.txt", os.link), ("index.json", lambda _, p: p.mkdir()))):
+        folder = g / f"split-{i}"; folder.mkdir(); (folder / "00.txt").write_text("old\n"); make(gs, folder / name)
+        before = snapshot(g)
+        r = run(SP + ["split", str(gs), "--out", str(folder)])
+        assert r.returncode != 0 and str(folder / name) in r.stderr and "Traceback" not in r.stderr and snapshot(g) == before, (i, name, r.stderr)
+    shutil.copy2(gs, g / "split-0/02.txt"); (g / "split-0/index.json").unlink()
+    before = snapshot(g)
+    r = run(SP + ["split", str(g / "split-0/02.txt"), "--out", str(g / "split-0")])  # the source itself is named like a passage
+    assert r.returncode != 0 and "must differ" in r.stderr and snapshot(g) == before
+    assert "not a directory" in run(SP + ["split", str(gs), "--out", str(g / "other.srt")]).stderr
+    # An ordinary file is replaced whole: another name of the old one keeps its content, and no temporary file stays behind
+    (g / "old.srt").write_text("old\n"); os.link(g / "old.srt", g / "backup.srt")
+    assert run(SP + commands["script"] + ["--out", str(g / "old.srt")]).returncode == 0
+    assert "-->" in (g / "old.srt").read_text() and (g / "backup.srt").read_text() == "old\n" and stat.S_IMODE(os.stat(g / "old.srt").st_mode) == stat.S_IMODE(os.stat(g / "other.srt").st_mode)
+    r = run(SP + ["speak", str(gs), "--media", str(g / "other.srt"), "--tts", f"cp {gs} {{out}}", "--out", str(g / "old.srt")], env=with_bin(b))
+    assert r.returncode != 0 and "-->" in (g / "old.srt").read_text() and not ran.exists() and not [p for p in g.rglob("*") if ".tmp." in p.name]
     # Several speakers: a cue that opens with the name of a speaker in the brief ("Name: ...") starts a new line of the voice script
     cast = d / "cast.json"
     cast.write_text(json.dumps({"speakers": [{"name": "Ana", "gender": "female", "voice": "amy"}, {"name": "Marko", "voice": "joe"}, {"name": "Guest"}]}))
@@ -1959,7 +2211,7 @@ def test_subs() -> None:
         (d / "fail.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nFAIL here\n")
         r = run(SP + ["speak", str(d / "fail.srt"), "--tts", engine, "--out", str(d / "f.wav")])
         assert r.returncode != 0 and "the TTS command failed on line 1 (00:01)" in r.stderr and "engine down" in r.stderr and "Traceback" not in r.stderr
-    ok("subs.py: passages with context, join on source timings (silence snap, split, wrap, glossary/keep/number/speed checks), translit, voice script and speak, a voice per speaker")
+    ok("subs.py: passages with context, join on source timings (silence snap, split, wrap, glossary/keep/number/speed checks), translit, voice script and speak, a voice per speaker, sentence ends in many scripts, no output through a link")
 
 
 MOCK_TTS = """import math, struct, sys, wave
@@ -2214,7 +2466,20 @@ def test_real_repo_install() -> None:
     ok("bootstrap real repo: v2.1.0 media scripts pruned (edited one backed up), skill-bundled tools installed 0755, no dangling references, clean uninstall")
 
 
+def always_loaded(root: Path) -> int:
+    """Bytes every session pays for: the rules, and one description per skill."""
+    total = len((root / "AGENTS.md").read_bytes())
+    for sm in sorted(root.glob("skills/*/SKILL.md")):
+        raw_desc = re.search(r"^description:(.*?)(?=^[A-Za-z_-]+:|^---$|\Z)", sm.read_text(encoding="utf-8"), re.S | re.M).group(1)  # type: ignore[union-attr]
+        total += len(" ".join(re.sub(r"^\s*>-\s*", "", raw_desc).split()).encode("utf-8"))
+    return total
+
+
 def test_repo_hygiene() -> None:
+    sample = TMP / "budget"; (sample / "skills/x").mkdir(parents=True)
+    (sample / "AGENTS.md").write_text("é\n", encoding="utf-8")
+    (sample / "skills/x/SKILL.md").write_text("---\nname: x\ndescription: >-\n  Преводи\n  на 日本語 — да.\ncompatibility: y\n---\n# X\n", encoding="utf-8")
+    assert always_loaded(sample) == 3 + len("Преводи на 日本語 — да.".encode("utf-8")) > 3 + len("Преводи на 日本語 — да.")  # bytes, not characters
     assert sorted(p.name for p in (REPO / "scripts").iterdir()) == ["project-init.py", "wiki-lint.py"]  # media tools live in their skills
     assert sorted(p.name for p in SKILLS.iterdir()) == ["audio-analysis", "take-notes", "translate-media", "video-analysis"]
     for pname in ("notes.md", "wiki.md", "remember.md", "wiki-lint.md"):
@@ -2222,7 +2487,6 @@ def test_repo_hygiene() -> None:
     for pf in sorted((REPO / "prompts").glob("*.md")):
         ptxt = pf.read_text(encoding="utf-8")
         assert re.match(r"\A---\ndescription: .+\n---\n", ptxt), f"prompt frontmatter must be description-only: {pf}"
-    loaded = len((REPO / "AGENTS.md").read_bytes())  # what every session pays for: the rules and one description per skill
     for sk_dir in sorted(SKILLS.iterdir()):
         sm = sk_dir / "SKILL.md"
         txt = sm.read_text(encoding="utf-8")
@@ -2236,8 +2500,7 @@ def test_repo_hygiene() -> None:
         desc = " ".join(re.sub(r"^\s*>-\s*", "", raw_desc).split())
         assert "Use when" in desc and "Do not use" in desc and len(desc) <= 200 and not desc.endswith("\n"), (sm, len(desc))
         assert len(txt.splitlines()) <= 160, f"{sm} exceeds the 160-line skill budget"
-        loaded += len(desc)
-    assert loaded <= 3200, f"AGENTS.md and the skill descriptions load into every session: {loaded} bytes, budget 3200"
+    assert (loaded := always_loaded(REPO)) <= 3200, f"AGENTS.md and the skill descriptions load into every session: {loaded} bytes, budget 3200"
     notes_skill = (SKILLS / "take-notes/SKILL.md").read_text(encoding="utf-8")
     assert "[no speech]" in notes_skill and "re-read it from disk" in notes_skill and "take-notes/SKILL.md" in (REPO / "prompts/notes.md").read_text(encoding="utf-8")
     routes = {"audio-analysis": ("video-analysis", "take-notes", "translate-media"), "video-analysis": ("audio-analysis", "take-notes"),
@@ -2281,6 +2544,8 @@ def main() -> int:
         test_bootstrap()
         test_prompts()
         test_harness_registry()
+        test_harness_ownership()
+        test_symlinked_home()
         test_project_init()
         test_wiki_lint()
         test_media_probe()

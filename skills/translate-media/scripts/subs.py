@@ -14,7 +14,7 @@ The TTS command is any program that reads text on stdin (or takes it as {text}) 
 
 from __future__ import annotations
 
-import argparse, bisect, json, re, shlex, shutil, subprocess, sys, tempfile, unicodedata, wave
+import argparse, bisect, contextlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, unicodedata, wave
 from pathlib import Path
 
 CUE_RE = re.compile(r"(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[ \t]*-->[ \t]*(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[^\n]*\n(.*?)(?=\n[ \t]*\n|\Z)", re.S)
@@ -22,7 +22,7 @@ TAG_RE = re.compile(r"<[^>]*>|\{\\[^}]*\}")
 LINE_RE = re.compile(r"\s*(\d+)\s*\|(.*)")
 DOUBT = "[?]"  # a translator ends a line with this to ask for a second look
 LINE_CHARS, CUE_CHARS = 42, 84  # one subtitle line, and the two lines a cue may show
-SENTENCE_END = re.compile(r"[.?!…。？！؟۔।]['\"’”“»」』)\]\s]*$")  # the full stops of several scripts; a closing quote may follow
+SENTENCE_END = re.compile(r"[.?!…。？！．｡؟۔।॥။]['\"’‘”“»«›‹」』｣）】》〉〕］｝＂＇)\]}\s]*$")  # the full stops of several scripts; closing quotes and brackets may follow
 RATE = 24000  # voice track sample rate (mono, 16-bit)
 # The voice is levelled, then keys a compressor on the original: it drops by a fixed amount (the dry share that `mix`
 # leaves) while the voice speaks and returns in the pauses.
@@ -43,6 +43,37 @@ def existing(raw: str, label: str) -> Path:
     if not (path := Path(raw)).is_file():
         die(f"{label} not found: {raw}")
     return path
+
+
+def output_path(raw: str | Path, *inputs: Path | None) -> Path:
+    """The path to write: never a symlink, a directory, or a file this command reads, under that or any other name (a hard link)."""
+    out = Path(raw)
+    if out.is_symlink() or (out.exists() and not out.is_file()):
+        die(f"refusing to overwrite a symlink, directory, or special file: {out}")
+    if out.exists() and any(src and os.path.samefile(out, src) for src in inputs):
+        die(f"--out must differ from the files the command reads: {out}")
+    return out.parent.resolve() / out.name
+
+
+@contextlib.contextmanager
+def replacing(out: Path):
+    """A temporary file beside `out`, renamed over it on success: a failed write keeps the old file, and nothing is written through a link."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw = tempfile.mkstemp(prefix=f".{out.stem[:40]}.tmp.", suffix=out.suffix, dir=str(out.parent))
+    os.close(fd)
+    umask = os.umask(0o022)
+    os.umask(umask)
+    os.chmod(raw, 0o666 & ~umask)
+    try:
+        yield Path(raw)
+        os.replace(raw, out)
+    finally:
+        Path(raw).unlink(missing_ok=True)
+
+
+def write_text(out: Path, text: str) -> None:
+    with replacing(out) as tmp:
+        tmp.write_text(text, encoding="utf-8")
 
 
 def load_json(path: Path, label: str):
@@ -108,8 +139,7 @@ def read_cues(path: Path) -> list[tuple[float, float, str]]:
 
 
 def write_srt(path: Path, cues: list[tuple[float, float, str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(f"{n}\n{stamp(s)} --> {stamp(e)}\n{text}\n\n" for n, (s, e, text) in enumerate(cues, 1)), encoding="utf-8")
+    write_text(path, "".join(f"{n}\n{stamp(s)} --> {stamp(e)}\n{text}\n\n" for n, (s, e, text) in enumerate(cues, 1)))
 
 
 def load_brief(raw: str | None) -> dict:
@@ -178,21 +208,24 @@ def cmd_split(a: argparse.Namespace) -> int:
         firsts.insert(0, 0)
 
     out = Path(a.out).resolve()
+    if out.exists() and not out.is_dir():
+        die(f"--out is not a directory: {out}")
     out.mkdir(parents=True, exist_ok=True)
-    for stale in out.iterdir():
-        if re.fullmatch(r"\d+\.txt", stale.name):
-            stale.unlink()
+    stale = [p for p in out.iterdir() if re.fullmatch(r"\d+\.txt", p.name)]
+    for path in (*stale, out / "index.json"):  # all checked before the first one goes
+        output_path(path, source, *(Path(p) for p in (a.brief, a.outline) if p))
+    for path in stale:
+        path.unlink()
     width, passages = max(2, len(str(len(firsts)))), []
     for n, (lo, hi) in enumerate(zip(firsts, [*firsts[1:], len(cues)]), 1):
         title = titles.get(lo, "")
         head = f"# Passage {n} of {len(firsts)} · {clock(cues[lo][0])}–{clock(cues[hi - 1][1])}" + (f" · {title}" if title else "")
         context = [f"~{i + 1}| {texts[i]}" for i in range(max(0, lo - 3), lo)]  # the lines before, for continuity only
         name = f"{n:0{width}d}.txt"
-        (out / name).write_text("\n".join([head, *context, *(f"{i + 1}| {texts[i]}" for i in range(lo, hi))]) + "\n", encoding="utf-8")
+        write_text(out / name, "\n".join([head, *context, *(f"{i + 1}| {texts[i]}" for i in range(lo, hi))]) + "\n")
         passages.append({"id": n, "file": name, "first": lo + 1, "last": hi, "start_time": clock(cues[lo][0]), "end_time": clock(cues[hi - 1][1]), "title": title})
         print(f"{name}  {clock(cues[lo][0])}-{clock(cues[hi - 1][1])}  cues {lo + 1}-{hi}  {title}".rstrip())
-    (out / "index.json").write_text(json.dumps({"subtitles": str(source), "cues": len(cues), "passages": passages}, indent=2, ensure_ascii=False) + "\n",
-                                    encoding="utf-8")
+    write_text(out / "index.json", json.dumps({"subtitles": str(source), "cues": len(cues), "passages": passages}, indent=2, ensure_ascii=False) + "\n")
     return 0
 
 
@@ -304,9 +337,8 @@ def cmd_join(a: argparse.Namespace) -> int:
             at = stop
         if total / max(end - start, 0.2) > a.cps:
             notes.append((cid, "fast", f"{total / max(end - start, 0.2):.0f} characters per second: shorten"))
-    out = Path(a.out).resolve() if a.out else source.with_name(re.sub(r"\.[A-Za-z]{2,3}(-[A-Za-z0-9]+)*$", "", source.stem) + f".{a.lang}.srt")
-    if out == source:
-        die("--out must differ from the source subtitles")
+    out = output_path(a.out or source.with_name(re.sub(r"\.[A-Za-z]{2,3}(-[A-Za-z0-9]+)*$", "", source.stem) + f".{a.lang}.srt"),
+                 source, *files, *(Path(p) for p in (a.brief, a.media) if p))
     write_srt(out, entries)
     print(out)
     blank = sum(1 for text in done.values() if not text)
@@ -349,9 +381,8 @@ def to_cyrillic(text: str) -> str:
 # -- script, speak ---------------------------------------------------------
 
 def cmd_script(a: argparse.Namespace) -> int:
-    source, out = existing(a.subtitles, "subtitle file").resolve(), Path(a.out).resolve()
-    if out == source:
-        die("--out must differ from the source subtitles")
+    source = existing(a.subtitles, "subtitle file").resolve()
+    out = output_path(a.out, source, *([existing(a.brief, "brief")] if a.brief else []))
     lines, names = [], voices(load_brief(a.brief))
     for start, end, text in read_cues(source):  # a sentence cut across cues is spoken as one breath; a named speaker starts a new line
         if (lines and not speaker(text, names)[0] and not SENTENCE_END.search(lines[-1][2]) and start - lines[-1][1] < 0.8
@@ -376,7 +407,8 @@ def cmd_speak(a: argparse.Namespace) -> int:
     voice_of = lambda who: names.get(who) or a.voice or ""
     if "{voice}" in a.tts and (mute := [i for i, (who, said) in enumerate(cast) if any(map(str.isalnum, said)) and not voice_of(who)]):
         die(f'line {mute[0] + 1} ({clock(cues[mute[0]][0])}) has no voice: pass --voice, or give its speaker a "voice" in the brief')
-    media, out = (existing(a.media, "media file") if a.media else None), Path(a.out).resolve()
+    media = existing(a.media, "media file") if a.media else None
+    out = output_path(a.out, Path(a.script), media, Path(a.brief) if a.brief else None)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     def render(src: Path, dest: Path, speed: float) -> float:
@@ -424,13 +456,14 @@ def cmd_speak(a: argparse.Namespace) -> int:
                 written, cursor, spoken = round(at * RATE) + len(frames) // 2, at + length, spoken + 1
                 if due is not None and cursor - due > 1.0:
                     late.append(f"  {clock(start)} line {i + 1} runs {cursor - due:.1f} s into the next: shorten it")
-        if media is None:
-            shutil.copyfile(track, out)
-        else:
-            res = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(media), "-i", str(track), "-filter_complex", MIX.format(wet=1 - 10 ** (-a.duck / 20)), "-map", "[mix]", str(out)],
-                                 capture_output=True, text=True, errors="replace")
-            if res.returncode != 0 or not out.is_file():
-                die(f"ffmpeg could not mix the voice over {media.name}: {res.stderr.strip()[-300:]}")
+        with replacing(out) as mixed:
+            if media is None:
+                shutil.copyfile(track, mixed)
+            else:
+                res = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(media), "-i", str(track), "-filter_complex", MIX.format(wet=1 - 10 ** (-a.duck / 20)), "-map", "[mix]", str(mixed)],
+                                     capture_output=True, text=True, errors="replace")
+                if res.returncode != 0 or mixed.stat().st_size == 0:
+                    die(f"ffmpeg could not mix the voice over {media.name}: {res.stderr.strip()[-300:]}")
     print(out)
     print(f"lines spoken: {spoken}, hurried: {fast}, too long: {len(late)}" + (f", voices: {len(used)}" if "{voice}" in a.tts else "")
           + ("" if media else " (voice only: pass --media to mix it over the original)"))
@@ -439,15 +472,13 @@ def cmd_speak(a: argparse.Namespace) -> int:
 
 
 def cmd_translit(a: argparse.Namespace) -> int:
-    src, out = existing(a.file, "file"), Path(a.out).resolve()
-    if out == src.resolve():
-        die("--out must differ from the input")
+    src = existing(a.file, "file")
+    out = output_path(a.out, src)
     try:
         text = src.read_text(encoding="utf-8-sig")
     except (OSError, ValueError) as e:
         die(f"cannot read {src}: {e}")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(to_latin(text) if a.to == "latin" else to_cyrillic(text), encoding="utf-8")
+    write_text(out, to_latin(text) if a.to == "latin" else to_cyrillic(text))
     print(out)
     return 0
 

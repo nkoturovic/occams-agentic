@@ -93,8 +93,9 @@ OpenCode's instructions are yours to set: add `~/.agents/AGENTS.md` to `instruct
 
 - `wiki/`, `repos/`, `scratch/`, and your own skills are never touched, and a harness file that exists and differs is left alone without `--force`.
 - Every installed file is recorded by SHA-256 in `~/.agents/.occams-agentic/manifest.json`. An update backs up each file it replaces, and any edited file it drops; the last five backups are kept.
-- Writes are atomic, and the installer refuses to write through a symlinked directory.
-- `--uninstall` removes only what is still as installed, and the links that lead to it. It deletes the backups.
+- Writes are atomic, and the installer refuses to write through a symlinked directory, `~/.agents/` itself included.
+- The manifest also records each link and copy placed in a harness. Only those are taken back, by `--uninstall` or by an update that drops their source, and only while unchanged; anything else that leads to `~/.agents/` is listed as `KEEP` and left to you.
+- `--uninstall` removes only what is still as installed. It deletes the backups.
 
 ## Tests
 
