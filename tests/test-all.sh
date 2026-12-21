@@ -2334,6 +2334,58 @@ def test_subs() -> None:
         for p in list(aside.iterdir()): p.rename(full / p.name)
         shutil.rmtree(aside.parent)
         assert snapshot(g) == before
+    # A disk that ignores case (macOS, Windows) finds INDEX.JSON under index.json: as an input it is refused like any other, and
+    # as an old output it is set aside and put back under its own name. The stand-in answers every lookup that way
+    (g / "caseless.py").write_text("""import io, os, runpy, sys
+lstat, listdir = os.lstat, os.listdir
+def found(path):
+    folder, name = os.path.split(os.fspath(path))
+    try: lstat(path)
+    except FileNotFoundError:
+        try: return next((os.path.join(folder, n) for n in listdir(folder or ".") if n.lower() == name.lower()), path)
+        except OSError: pass
+    except OSError: pass
+    return path
+def caseless(real, paths):
+    def call(*args, **kwargs):
+        if any(isinstance(a, (int, bytes)) for a in args[:paths]) or kwargs.get("dir_fd") is not None: return real(*args, **kwargs)
+        return real(*map(found, args[:paths]), *args[paths:], **kwargs)
+    return call
+for name, paths in (("stat", 1), ("lstat", 1), ("access", 1), ("chmod", 1), ("unlink", 1), ("remove", 1), ("open", 1), ("readlink", 1), ("replace", 2), ("rename", 2)):
+    setattr(os, name, caseless(getattr(os, name), paths))
+io.open = caseless(io.open, 1)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+""")
+    ci = g / "caseless"; ci.mkdir()
+    ignores_case = (g / "CASELESS").exists()  # then this disk is the real thing, and the stand-in changes nothing
+    split_ci = lambda *a, n=99: run([sys.executable, "-B", str(g / "caseless.py"), str(g / "faulty.py"), str(n), "1", "os", str(SUBS_PY), "split", *map(str, a), "--out", str(ci), "--cues", "1"])
+    sections = json.dumps({"sections": [{"title": "One"}, {"title": "Two", "start": 4}]})
+    for name, body, args in (("INDEX.JSON", sections, (gs, "--outline", ci / "INDEX.JSON")), ("Index.json", sections, (gs, "--outline", ci / "index.json")),
+                             ("01.TXT", gs.read_text(), (ci / "01.TXT",)), ("02.Txt", "{}", (gs, "--brief", ci / "02.Txt"))):
+        (ci / name).write_text(body); (ci / "03.txt").write_text("old 3\n")
+        before = snapshot(g)
+        r = split_ci(*args)
+        assert r.returncode != 0 and "must differ" in r.stderr and str(ci / name) in r.stderr and snapshot(g) == before, (name, r.stdout + r.stderr)
+        (ci / name).unlink()
+    os.symlink(gs, ci / "INDEX.JSON")
+    r = split_ci(gs)
+    assert r.returncode != 0 and "symlink" in r.stderr and (ci / "INDEX.JSON").is_symlink() and gs.read_text() == sc.read_text(), r.stderr
+    (ci / "INDEX.JSON").unlink()
+    for name in ("01.TXT", "INDEX.JSON", "Notes.TXT", "07.TXT"): (ci / name).write_text(f"old {name}\n")
+    os.chmod(ci / "INDEX.JSON", 0o600)
+    before, inodes = snapshot(g), {p.name: os.stat(p).st_ino for p in ci.iterdir()}
+    for n in range(3 + 4):  # 01.TXT, 03.txt, and INDEX.JSON step aside, three passages and, last, index.json come in
+        r = split_ci(gs, n=n)
+        assert r.returncode != 0 and r.stderr == "Error: [Errno 5] Input/output error\n" and snapshot(g) == before and {p.name: os.stat(p).st_ino for p in ci.iterdir()} == inodes, (n, r.stderr)
+    assert split_ci(gs, n=7).returncode == 0
+    assert sorted(p.name for p in ci.iterdir()) == ["01.txt", "02.txt", "03.txt", "07.TXT", "Notes.TXT", "index.json"] and stat.S_IMODE(os.stat(ci / "index.json").st_mode) == 0o600
+    if not ignores_case:  # where case counts, those are other files, and stay
+        for name in ("01.TXT", "INDEX.JSON"): (ci / name).write_text("mine\n")
+        assert run(SP + ["split", str(gs), "--out", str(ci)]).returncode == 0
+        assert sorted(p.name for p in ci.iterdir()) == ["01.TXT", "01.txt", "07.TXT", "INDEX.JSON", "Notes.TXT", "index.json"] and (ci / "01.TXT").read_text() == (ci / "INDEX.JSON").read_text() == "mine\n"
+    shutil.rmtree(ci)
+    before = snapshot(g)
     r = limited("script", str(g / "long.srt"), "--out", str(g / "other.srt"))
     assert r.returncode != 0 and r.stderr.startswith("Error: ") and snapshot(g) == before, r.stderr
     assert faulty(8, 1, "os").returncode == 0 and sorted(p.name for p in full.iterdir()) == ["01.txt", "02.txt", "03.txt", "index.json"]  # there is no ninth rename

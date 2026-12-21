@@ -235,6 +235,17 @@ def corrected(text: str, brief: dict) -> str:
 
 # -- split -----------------------------------------------------------------
 
+def in_the_way(out: Path, names: list[str]) -> list[Path]:
+    """What a run that writes `names` replaces in `out`: the passages and index of an earlier one, and whatever the file system
+    finds under a new name. Where it ignores case that is INDEX.JSON for index.json; the entry is returned as it is spelled."""
+    entries = {p.name: p for p in out.iterdir()}
+    old = [p for name, p in entries.items() if re.fullmatch(r"\d+\.txt|index\.json", name)]
+    for name in names:
+        if name not in entries and os.path.lexists(out / name):
+            old.append(next((p for p in entries.values() if p.name.lower() == name), out / name))
+    return old
+
+
 def cmd_split(a: argparse.Namespace) -> int:
     if a.cues < 1: die("--cues must be >= 1")
     source = existing(a.subtitles, "subtitle file").resolve()
@@ -265,16 +276,16 @@ def cmd_split(a: argparse.Namespace) -> int:
     if out.exists() and not out.is_dir():
         die(f"--out is not a directory: {out}")
     out.mkdir(parents=True, exist_ok=True)
-    old = [p for p in out.iterdir() if re.fullmatch(r"\d+\.txt|index\.json", p.name)]
+    width, passages = max(2, len(str(len(firsts)))), []
+    names = [f"{n:0{width}d}.txt" for n in range(1, len(firsts) + 1)]
+    old = in_the_way(out, [*names, "index.json"])
     for path in old:
         output_path(path, source, *(Path(p) for p in (a.brief, a.outline) if p))
-    width, passages = max(2, len(str(len(firsts)))), []
     with replacing_all(out, old) as tmp:
-        for n, (lo, hi) in enumerate(zip(firsts, [*firsts[1:], len(cues)]), 1):
+        for n, (name, lo, hi) in enumerate(zip(names, firsts, [*firsts[1:], len(cues)]), 1):
             title = titles.get(lo, "")
             head = f"# Passage {n} of {len(firsts)} · {clock(cues[lo][0])}–{clock(cues[hi - 1][1])}" + (f" · {title}" if title else "")
             context = [f"~{i + 1}| {texts[i]}" for i in range(max(0, lo - 3), lo)]  # the lines before, for continuity only
-            name = f"{n:0{width}d}.txt"
             (tmp / name).write_text("\n".join([head, *context, *(f"{i + 1}| {texts[i]}" for i in range(lo, hi))]) + "\n", encoding="utf-8")
             passages.append({"id": n, "file": name, "first": lo + 1, "last": hi, "start_time": clock(cues[lo][0]), "end_time": clock(cues[hi - 1][1]), "title": title})
         (tmp / "index.json").write_text(json.dumps({"subtitles": str(source), "cues": len(cues), "passages": passages}, indent=2, ensure_ascii=False) + "\n",
