@@ -41,14 +41,14 @@ Subtitles need no further step: mpv, VLC, and most players load a `.srt` that si
 
 ## Backends
 
-The first one available runs:
+`"$SKILL/scripts/transcribe" --check` reports the backend and model a run would use, or what is missing. The first one available runs:
 
-1. `whisper-cli` / `whisper-cpp` — whisper.cpp; fastest, GPU-capable; models live in `WHISPER_MODEL_DIR` (default `~/.local/share/whisper.cpp`).
+1. `whisper-cli` / `whisper-cpp` — whisper.cpp; uses a GPU when built for one (Metal, CUDA, Vulkan); models live in `WHISPER_MODEL_DIR` (default `~/.local/share/whisper.cpp`).
 2. Python `faster_whisper` module — CPU `int8` or CUDA `float16`, with voice-activity filtering when `onnxruntime` is installed.
 3. `whisper-ctranslate2`, `faster-whisper`, or `whisper` on `PATH`.
 4. `nix run "$WHISPER_NIX_FLAKE"` — only when that variable is set.
 
-If none exists, say so and offer an install (a `whisper-cpp` package, or `pip install faster-whisper`) rather than guessing.
+If none exists, say so and offer an install rather than guessing: `pip install faster-whisper` suits a CPU or an NVIDIA GPU, a whisper.cpp package suits Apple Silicon.
 
 ## Verify before handing over
 

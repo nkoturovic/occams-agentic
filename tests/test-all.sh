@@ -496,7 +496,7 @@ def test_harness_registry() -> None:
     shipped = json.loads((REPO / "harnesses.json").read_text())
     assert sorted(shipped) == ["claude", "codex", "copilot", "gemini", "octet", "opencode", "pi"]
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    assert all(f"| `~/{h['dir']}` |" in readme for h in shipped.values())  # the README table is the registry, nothing more
+    assert "(harnesses.json)" in readme and not any(f"`~/{h['dir']}`" in readme for h in shipped.values())  # the registry is the only list
     case, src, home, ah = new_case("registry")
     (src / "prompts").mkdir(); (src / "prompts/notes.md").write_text("---\ndescription: n\n---\nbody\n")
     for d in (".acme/agent", ".codex", ".zed", ".copybox"): (home / d).mkdir(parents=True)
@@ -1131,7 +1131,7 @@ def test_media_analyze() -> None:
 def test_transcribe() -> None:
     tr = str(TRANSCRIBE)
     help_out = run([tr, "--help"]).stdout
-    assert all(tok in help_out for tok in ("--download-model", "--denoise", "WHISPER_MODEL_DIR", "stdout"))
+    assert all(tok in help_out for tok in ("--download-model", "--denoise", "--check", "WHISPER_MODEL_DIR", "stdout"))
     wav = TMP / "s.wav"; wav.write_bytes(b"")
     assert "File not found" in run([tr, "/no/a.mp3"]).stderr
     assert "Invalid --format" in run([tr, str(wav), "--format", "bogus"]).stderr
@@ -1244,6 +1244,18 @@ class WhisperModel:
     assert r.returncode == 0 and r.stdout.strip() == str(rel_cwd / "sub/dir/my lecture.srt"), r.stderr
     r = run([tr, "-m", "small", "-o", str(o_cpp), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_cpp), WHISPER_MODEL_DIR=str(mdir)))
     assert r.returncode != 0 and f"Whisper model not found at {mdir}/ggml-small.bin" in r.stderr and "--download-model" in r.stderr
+    # --check: what a run would use, without an input file; status 1 names what is missing
+    env_ck = clean_env(PATH=str(b_cpp), WHISPER_MODEL_DIR=str(mdir))
+    r = run([tr, "--check", "-m", "base"], env=env_ck)
+    assert r.returncode == 0 and r.stdout.splitlines() == [f"ffmpeg   {b_cpp}/ffmpeg", f"backend  whisper.cpp: {b_cpp}/whisper-cli", f"model    {mdir}/ggml-base.bin"], r.stdout + r.stderr
+    r = run([tr, "--check", "-m", "small"], env=env_ck)
+    assert r.returncode == 1 and f"model    missing: {mdir}/ggml-small.bin" in r.stdout and "--download-model" in r.stdout
+    r = run([tr, "--check"], env=env_fw)
+    assert r.returncode == 0 and "backend  faster-whisper: python3 module" in r.stdout and "model    large-v3-turbo" in r.stdout
+    r = run([tr, "--check"], env=clean_env(WHISPER_NIX_FLAKE=None, PATH=str(b_nix)))
+    assert r.returncode == 1 and r.stdout.startswith("ffmpeg   missing") and "backend  missing: Install whisper-cli" in r.stdout and "NIX_RAN" not in r.stderr
+    r = run([tr, "--check"], env=clean_env(WHISPER_NIX_FLAKE="example#whisper", WHISPER_MODEL_DIR=str(mdir), WHISPER_MODEL="base", PATH=str(b_nix)))
+    assert r.returncode == 1 and "backend  whisper.cpp through nix run example#whisper" in r.stdout and f"model    {mdir}/ggml-base.bin" in r.stdout and "NIX_RAN" not in r.stderr
     # A backend that exits 0 without writing is an error, never a phantom transcript; an empty transcript is flagged
     b_none = mkbin("none", True); write_exec(b_none / "whisper-cli", "#!/usr/bin/env bash\nexit 0\n")
     r = run([tr, "-m", str(model), "-o", str(TMP / "onone"), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
@@ -1520,9 +1532,11 @@ def test_standalone_skills() -> None:
     skill, cwd, env = sandbox("audio-analysis")
     for media in ("talk.mp4", "meeting.m4a", "lecture.mkv"): (cwd / media).write_bytes(b"0")
     blocks = skill_blocks("audio-analysis")
-    assert len(blocks) == 1 and blocks[0].count("$SKILL/scripts/transcribe") == 3 and not documented("audio-analysis")
+    assert len(blocks) == 1 and blocks[0].count("$SKILL/scripts/transcribe") == 3 and documented("audio-analysis") == ['"$SKILL/scripts/transcribe" --check']
     res = script(blocks, env, cwd)
     assert res.stdout.splitlines() == [str(cwd / "talk.srt"), str(cwd / "out/meeting.txt")] + [str(cwd / f"lecture.{e}") for e in ("txt", "srt", "vtt", "json")]
+    assert script(documented("audio-analysis"), env, cwd).stdout.splitlines() == [  # the readiness check needs no input file
+        f"ffmpeg   {b}/ffmpeg", "backend  faster-whisper: python3 module", "model    large-v3-turbo (the backend fetches it on first use)"]
     assert (cwd / "talk.srt").read_text().startswith("1\n00:00:01,000 --> 00:00:09,000\nWords copied exactly from the transcript.\n")
 
     # video-analysis: probe, scenes, dense ffmpeg sampling, clip, and all three analyze forms against a loopback endpoint

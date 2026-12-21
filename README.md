@@ -25,7 +25,7 @@ Run it again after a `git pull` to update. `--uninstall` removes what it install
 | `--no-harness`, `--no-wiki` | Skip the harness wiring or the wiki |
 | `AGENTS_HOME=<dir>` | Install somewhere other than `~/.agents/` |
 
-Needs `bash` and `python3` 3.9 or later, with no packages to install. The media skills also need `ffmpeg` and a Whisper backend (whisper.cpp, `faster-whisper`, or a `whisper` CLI).
+Needs `bash` and `python3` 3.9 or later, with no packages to install. The media skills use a few [local tools](#tooling).
 
 ## What gets installed
 
@@ -72,23 +72,24 @@ cp -r skills/take-notes ~/.claude/skills/         # one skill into one harness
 cp -r skills/take-notes <repo>/.agents/skills/    # shared with a team through a repository
 ```
 
-A repository's `.agents/skills/` is read by Codex, GitHub Copilot, and OpenCode; Copilot also reads `.github/skills/`, and Claude Code reads `.claude/skills/`. Every tool lists its options with `--help`.
+Put the copy wherever your harness reads skills from. Every tool lists its options with `--help`.
+
+## Tooling
+
+| Tool | For | Choosing one |
+|---|---|---|
+| `ffmpeg` with `ffprobe` | every media skill | any recent build |
+| A Whisper backend | transcripts | `pip install faster-whisper` on a CPU or an NVIDIA GPU; whisper.cpp on Apple Silicon |
+| `yt-dlp` | a recording given as a URL | optional |
+| A text-to-speech command | a voice-over | optional; anything that writes a WAV, such as Piper |
+
+`skills/take-notes/scripts/transcribe --check` reports the backend and model a run would use, or what is missing. Nothing is installed for you: use your own package manager.
 
 ## Harnesses
 
-Codex, GitHub Copilot, Pi, OpenCode, Octet, and T3 Code read `~/.agents/skills/` themselves. Instructions and prompts are wired from `harnesses.json`, as symlinks, into the directories that already exist:
+A harness that reads `~/.agents/skills/` needs no wiring for skills. Everything else is declared in one place, [`harnesses.json`](harnesses.json): each harness's directory, the instruction file that should lead to `AGENTS.md`, and the directory that takes the prompts. The installer links those into the directories that already exist and never creates one.
 
-| Harness | Directory | Instructions | Prompts |
-|---|---|---|---|
-| Antigravity / Gemini CLI | `~/.gemini` | `GEMINI.md` | — |
-| Codex | `~/.codex` | `AGENTS.md` | — |
-| GitHub Copilot | `~/.copilot` | `copilot-instructions.md` | — |
-| Pi | `~/.pi/agent` | `AGENTS.md` | `prompts/` |
-| OpenCode | `~/.config/opencode` | yours to set: `instructions` in `opencode.jsonc` | `commands/` |
-| Octet | `~/.octet` | `AGENTS.md` (a copy) | `prompts/` (copies) |
-| Claude Code | `~/.claude` | `CLAUDE.md`, with `--claude` | — |
-
-Add any other harness in your own `~/.agents/harnesses.json`:
+Add a harness, or change a shipped one, in your own `~/.agents/harnesses.json`:
 
 ```json
 {"acme": {"dir": ".acme", "instructions": "RULES.md", "prompts": "commands", "skills": "skills"}}

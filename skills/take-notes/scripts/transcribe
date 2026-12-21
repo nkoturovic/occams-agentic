@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # transcribe - local speech-to-text for any ffmpeg-readable audio or video file.
 # Backend, first available: whisper-cli/whisper-cpp > python faster_whisper > whisper-ctranslate2/faster-whisper/whisper > $WHISPER_NIX_FLAKE
-# stdout carries only the paths written (one per line); progress and errors go to stderr.
+# stdout carries only the paths written (one per line), or the --check report; progress and errors go to stderr.
 set -euo pipefail
 
 MODEL="${WHISPER_MODEL:-large-v3-turbo}"
 MODEL_DIR="${WHISPER_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/whisper.cpp}"
 LANGUAGE="auto" FORMAT="srt" OUTPUT_DIR="." THREADS="" PROMPT=""
-DOWNLOAD_MODEL=false DENOISE=false INPUT="" TMP_DIR="" TMP_MODEL="" MODEL_PATH="" CHILD_PID=""
+DOWNLOAD_MODEL=false DENOISE=false CHECK=false INPUT="" TMP_DIR="" TMP_MODEL="" MODEL_PATH="" CHILD_PID=""
 EXTRA_ARGS=()
 
 # A backend's own stdout (it echoes the transcript) reaches a human terminal only, never a pipe or an agent.
@@ -29,6 +29,7 @@ Options:
       --prompt <text>       Vocabulary/context that primes spelling of names and terms
       --denoise             Voice-band filter for noisy recordings (highpass/lowpass + afftdn)
       --download-model      Download a missing ggml model for the whisper.cpp backends
+      --check               Report the backend and model a run would use, then exit (status 1 if something is missing)
   -h, --help                Show this help and exit
 Prints each written file path on stdout.
 Environment: WHISPER_MODEL, WHISPER_MODEL_DIR (ggml models), WHISPER_NIX_FLAKE (opt-in Nix fallback)
@@ -61,14 +62,17 @@ while [[ $# -gt 0 ]]; do
     --prompt) need_val "$@"; PROMPT="$2"; shift 2 ;;
     --denoise) DENOISE=true; shift ;;
     --download-model) DOWNLOAD_MODEL=true; shift ;;
+    --check) CHECK=true; shift ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     -*) die "Unknown option: $1 (use --help for usage)" ;;
     *) [[ -z "$INPUT" ]] || die "Multiple input files given: '$INPUT' and '$1'"; INPUT="$1"; shift ;;
   esac
 done
 
-[[ -n "$INPUT" ]] || { usage >&2; exit 1; }
-[[ -f "$INPUT" ]] || die "File not found: $INPUT"
+if [[ "$CHECK" != "true" ]]; then
+  [[ -n "$INPUT" ]] || { usage >&2; exit 1; }
+  [[ -f "$INPUT" ]] || die "File not found: $INPUT"
+fi
 case "$FORMAT" in
   all) FORMATS=(txt srt vtt json) ;;
   txt|srt|vtt|json) FORMATS=("$FORMAT") ;;
@@ -91,13 +95,16 @@ fi
 if [[ -z "$BACKEND_KIND" && -n "${WHISPER_NIX_FLAKE:-}" ]] && command -v nix >/dev/null 2>&1; then
   BACKEND_KIND="nix-whispercpp" BACKEND_BIN="$WHISPER_NIX_FLAKE"
 fi
-[[ -n "$BACKEND_KIND" ]] || die "No Whisper backend found. Install whisper-cli/whisper-cpp, Python faster-whisper, whisper-ctranslate2/whisper on PATH, or set WHISPER_NIX_FLAKE with nix."
+NO_BACKEND="Install whisper-cli/whisper-cpp, Python faster-whisper, whisper-ctranslate2/whisper on PATH, or set WHISPER_NIX_FLAKE with nix."
+[[ -n "$BACKEND_KIND" || "$CHECK" == "true" ]] || die "No Whisper backend found. $NO_BACKEND"
+
+ggml_path() { local name="${MODEL#ggml-}"; printf '%s\n' "${MODEL_DIR}/ggml-${name%.bin}.bin"; }
 
 resolve_ggml_model() {
   [[ -f "$MODEL" ]] && { MODEL_PATH="$MODEL"; return 0; }
   [[ "$MODEL" == */* ]] && die "Whisper model file not found: $MODEL"
   local name="${MODEL#ggml-}" path=""
-  path="${MODEL_DIR}/ggml-${name%.bin}.bin"
+  path="$(ggml_path)"
   if [[ ! -f "$path" ]]; then
     [[ "$DOWNLOAD_MODEL" == "true" ]] || die "Whisper model not found at $path. Re-run with --download-model or pass --model /path/to/model.bin"
     local url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${name%.bin}.bin"
@@ -129,6 +136,24 @@ detect_vulkan_icd() {
   done
   return 0
 }
+
+if [[ "$CHECK" == "true" ]]; then
+  rc=0
+  if command -v ffmpeg >/dev/null 2>&1; then printf 'ffmpeg   %s\n' "$(command -v ffmpeg)"
+  else printf 'ffmpeg   missing: install ffmpeg\n'; rc=1; fi
+  case "$BACKEND_KIND" in
+    "") printf 'backend  missing: %s\n' "$NO_BACKEND"; rc=1 ;;
+    *whispercpp)
+      if [[ "$BACKEND_KIND" == "nix-whispercpp" ]]; then printf 'backend  whisper.cpp through nix run %s\n' "$BACKEND_BIN"
+      else printf 'backend  whisper.cpp: %s\n' "$(command -v "$BACKEND_BIN")"; fi
+      path="$MODEL"; [[ -f "$path" || "$MODEL" == */* ]] || path="$(ggml_path)"
+      if [[ -f "$path" ]]; then printf 'model    %s\n' "$path"
+      else printf 'model    missing: %s (a run with --download-model fetches it)\n' "$path"; rc=1; fi ;;
+    py-faster-whisper) printf 'backend  faster-whisper: python3 module\nmodel    %s (the backend fetches it on first use)\n' "$MODEL" ;;
+    *) printf 'backend  %s\nmodel    %s (the backend fetches it on first use)\n' "$(command -v "$BACKEND_BIN")" "$MODEL" ;;
+  esac
+  exit "$rc"
+fi
 
 [[ "$BACKEND_KIND" == *whispercpp ]] && resolve_ggml_model
 if [[ "$BACKEND_KIND" == "py-faster-whisper" ]]; then

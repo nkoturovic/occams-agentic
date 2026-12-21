@@ -18,7 +18,7 @@ compatibility: >
 
 Produce notes someone can study instead of rewatching. **The transcript is the spine; frames add precision** (in silent video, frames are the spine). Write only what was said or shown, in the recording's language unless asked otherwise: never invent quotes, visuals, or facts, and mark the rare clarification of your own as `Editor:`.
 
-`$SKILL` is this skill's directory (the folder holding this file). It is self-contained: `scripts/transcribe` and `scripts/media.py` need only bash, python3, ffmpeg, and a Whisper backend; `--help` on either lists every option. Each step ends in a **Gate** — do not continue until it holds; after three failed attempts, flag the affected part for the user and proceed best-effort.
+`$SKILL` is this skill's directory (the folder holding this file). It is self-contained: `scripts/transcribe` and `scripts/media.py` need only bash, python3, ffmpeg, and a Whisper backend (`transcribe --check` shows the one a run would use, or what to install); `--help` on either lists every option. Each step ends in a **Gate** — do not continue until it holds; after three failed attempts, flag the affected part for the user and proceed best-effort.
 
 ```bash
 MEDIA=/abs/path/recording.mp4     # the recording
