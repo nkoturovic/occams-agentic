@@ -52,7 +52,7 @@ lecture-notes/
 └── slides/            # the frames they embed
 ```
 
-Ask in plain words, or use `/notes lecture.mp4` where prompts are wired. Local tools do the measurable work (speech recognition, scene detection, quote checking), the model reads the frames and writes, and an independent review closes the job. In an Obsidian vault with the Media Extended plugin, each section, slide, and quote links to its moment in the recording.
+Ask in plain words, or use `/notes lecture.mp4` where prompts are wired. Local tools do the measurable work (speech recognition, scene detection, checking every quote and link), the model reads the frames and writes, and an independent review closes the job. In an Obsidian vault with the Media Extended plugin, each section, slide, and quote links to its moment in the recording.
 
 The other skills do one part of that job on their own, or extend it:
 
@@ -113,7 +113,7 @@ No API key is needed: transcription and scene detection run locally, and image-c
 - Every installed file is recorded by SHA-256 in `~/.agents/.occams-agentic/manifest.json`; a file is backed up before it is replaced, and one you edited before it is removed.
 - `wiki/`, `repos/`, `scratch/`, and your own skills are never touched. A harness file that exists and differs is left alone without `--force`.
 - Writes are atomic, and the installer refuses to write through a symlinked directory.
-- `--uninstall` deletes the backups too, and leaves the links it made in harness directories for you to remove.
+- `--uninstall` also takes back what it wired into harness directories, but only a link that resolves into `~/.agents/` or a copy still identical to the installed file, and it deletes the backups.
 
 ## Tests
 

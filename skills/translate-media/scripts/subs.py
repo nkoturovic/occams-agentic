@@ -8,7 +8,8 @@
   speak     speak each cue with your TTS command at its time and mix it over the original audio
 
 A passage line is `<cue id>| <text>`. The translation returns every id once, with the text for that moment.
-The TTS command is any program that reads text on stdin (or takes it as {text}) and writes a WAV to {out}.
+The TTS command is any program that reads text on stdin (or takes it as {text}) and writes a WAV to {out};
+{voice} in it is filled per speaker, from the brief.
 """
 
 from __future__ import annotations
@@ -96,15 +97,28 @@ def read_cues(path: Path) -> list[tuple[float, float, str]]:
 
 
 def load_brief(raw: str | None) -> dict:
-    """The translation brief. The tool reads its glossary, keep list, and corrections; the rest is for the translator."""
+    """The translation brief. The tool reads its glossary, keep list, corrections, and speakers; the rest is for the translator."""
     brief = load_json(existing(raw, "brief"), "brief") if raw else {}
     ok = (isinstance(brief, dict) and isinstance(brief.get("glossary", {}), dict) and isinstance(brief.get("corrections", {}), dict)
-          and isinstance(brief.get("keep", []), list)
+          and isinstance(brief.get("keep", []), list) and isinstance(brief.get("speakers", []), list)
+          and all(isinstance(s, dict) and isinstance(s.get("name"), str) and isinstance(s.get("voice", ""), str) for s in brief.get("speakers", []))
           and all(isinstance(v, str) or (isinstance(v, list) and all(isinstance(x, str) for x in v)) for v in brief.get("glossary", {}).values())
           and all(isinstance(v, str) for v in [*brief.get("corrections", {}).values(), *brief.get("keep", [])]))
     if not ok:
-        die('the brief needs "glossary": {term: translation or [translations]}, "keep": [terms], "corrections": {wrong: right}')
+        die('the brief needs "glossary": {term: translation or [translations]}, "keep": [terms], "corrections": {wrong: right}, '
+            '"speakers": [{"name": ..., "voice"?: ...}]')
     return brief
+
+
+def voices(brief: dict) -> dict[str, str]:
+    """Speaker name, case-folded -> the voice that speaks their lines ("" when the brief names none)."""
+    return {s["name"].casefold(): s.get("voice", "") for s in brief.get("speakers", [])}
+
+
+def speaker(text: str, names: dict[str, str]) -> tuple[str, str]:
+    """(name, what they say) when a line opens with `Name:` for a speaker the brief knows, else ("", the line)."""
+    name, colon, rest = text.partition(":")
+    return (name.strip().casefold(), rest.strip()) if colon and name.strip().casefold() in names else ("", text)
 
 
 def term(pattern: str) -> re.Pattern:
@@ -328,9 +342,10 @@ def cmd_script(a: argparse.Namespace) -> int:
     source, out = existing(a.subtitles, "subtitle file").resolve(), Path(a.out).resolve()
     if out == source:
         die("--out must differ from the source subtitles")
-    lines: list[tuple[float, float, str]] = []
-    for start, end, text in read_cues(source):  # a sentence cut across cues is spoken as one breath
-        if lines and not lines[-1][2].endswith(SENTENCE_END) and start - lines[-1][1] < 0.8 and len(lines[-1][2]) + len(text) < a.max_chars:
+    lines, names = [], voices(load_brief(a.brief))
+    for start, end, text in read_cues(source):  # a sentence cut across cues is spoken as one breath; a named speaker starts a new line
+        if (lines and not speaker(text, names)[0] and not lines[-1][2].endswith(SENTENCE_END) and start - lines[-1][1] < 0.8
+                and len(lines[-1][2]) + len(text) < a.max_chars):
             lines[-1] = (lines[-1][0], end, f"{lines[-1][2]} {text}")
         else:
             lines.append((start, end, text))
@@ -344,8 +359,13 @@ def cmd_speak(a: argparse.Namespace) -> int:
     if "{out}" not in a.tts: die("--tts must contain {out}, the WAV file your command writes")
     if not 1.0 <= a.max_speed <= 2.0: die("--max-speed must be between 1 and 2")
     if not 0 <= a.duck <= 40: die("--duck must be between 0 and 40 dB")
+    if a.voice and "{voice}" not in a.tts: die("--voice needs {voice} in --tts")
     if not shutil.which("ffmpeg"): die("ffmpeg required on PATH")
-    cues, argv = read_cues(existing(a.script, "voice script")), shlex.split(a.tts)
+    cues, argv, names, used = read_cues(existing(a.script, "voice script")), shlex.split(a.tts), voices(load_brief(a.brief)), set()
+    cast = [speaker(text, names) for _, _, text in cues]  # (who, what they say): the label picks the voice and is not spoken
+    voice_of = lambda who: names.get(who) or a.voice or ""
+    if "{voice}" in a.tts and (mute := [i for i, (who, said) in enumerate(cast) if any(map(str.isalnum, said)) and not voice_of(who)]):
+        die(f'line {mute[0] + 1} ({clock(cues[mute[0]][0])}) has no voice: pass --voice, or give its speaker a "voice" in the brief')
     media, out = (existing(a.media, "media file") if a.media else None), Path(a.out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -364,11 +384,13 @@ def cmd_speak(a: argparse.Namespace) -> int:
         with wave.open(str(track), "wb") as w:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
             written = 0
-            for i, (start, _, text) in enumerate(cues):
+            for i, ((start, _, _), (who, text)) in enumerate(zip(cues, cast)):
                 if not any(ch.isalnum() for ch in text):
                     continue
+                voice = voice_of(who)
+                used.add(voice)
                 raw, seg = Path(tmp) / f"{i}.tts.wav", Path(tmp) / f"{i}.wav"
-                cmd = [tok.replace("{out}", str(raw)).replace("{text}", text) for tok in argv]
+                cmd = [tok.replace("{out}", str(raw)).replace("{voice}", voice).replace("{text}", text) for tok in argv]
                 try:
                     res = subprocess.run(cmd, input=None if "{text}" in a.tts else text + "\n", capture_output=True, text=True, errors="replace", timeout=a.timeout)
                 except (OSError, subprocess.TimeoutExpired) as e:
@@ -400,7 +422,8 @@ def cmd_speak(a: argparse.Namespace) -> int:
             if res.returncode != 0 or not out.is_file():
                 die(f"ffmpeg could not mix the voice over {media.name}: {res.stderr.strip()[-300:]}")
     print(out)
-    print(f"lines spoken: {spoken}, hurried: {fast}, too long: {len(late)}" + ("" if media else " (voice only: pass --media to mix it over the original)"))
+    print(f"lines spoken: {spoken}, hurried: {fast}, too long: {len(late)}" + (f", voices: {len(used)}" if "{voice}" in a.tts else "")
+          + ("" if media else " (voice only: pass --media to mix it over the original)"))
     print("\n".join(late), end="\n" if late else "")
     return 0
 
@@ -451,11 +474,15 @@ def main() -> int:
     s.add_argument("subtitles", help="translated SRT or VTT")
     s.add_argument("--out", required=True, help="voice script (SRT): edit its text for the ear, keep its times")
     s.add_argument("--max-chars", type=int, default=300, help="longest line to speak in one breath (default: 300 characters)")
+    s.add_argument("--brief", help='brief.json: a cue that opens with a speaker\'s name ("Name: ...") starts a new line')
     s.set_defaults(func=cmd_script)
 
     s = sub.add_parser("speak", help="synthesise a voice script and mix it over the original audio")
     s.add_argument("script", help="voice script from `script` (any SRT or VTT works)")
-    s.add_argument("--tts", required=True, help='TTS command, e.g. "piper -m voice.onnx -f {out}"; add {text} if it takes the text as an argument')
+    s.add_argument("--tts", required=True, help='TTS command, e.g. "piper -m voice.onnx -f {out}"; add {text} if it takes the text as an argument, '
+                                                'and {voice} to give each speaker a voice')
+    s.add_argument("--brief", help='brief.json: a line that opens with a speaker\'s name ("Name: ...") gets that speaker\'s "voice"; the name is not spoken')
+    s.add_argument("--voice", help="{voice} for every line whose speaker has none")
     s.add_argument("--out", required=True, help="audio to write: .m4a or .mka mixed with --media, or .wav for the voice alone")
     s.add_argument("--media", help="recording whose audio plays underneath, lowered while the voice speaks")
     s.add_argument("--duck", type=float, default=12.0, help="dB the original drops while the voice speaks (default: 12)")

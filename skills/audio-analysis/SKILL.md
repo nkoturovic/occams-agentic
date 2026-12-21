@@ -1,12 +1,8 @@
 ---
 name: audio-analysis
 description: >
-  Transcribe speech from audio or video files into text or subtitles (SRT, VTT, TXT, JSON)
-  locally with Whisper. Use when the user wants a transcript, subtitles or captions, or a
-  quick answer about what was said in a recording, even if they do not say "transcribe."
-  Do not use for what is visible on screen (use video-analysis), for a structured notes
-  document or write-up of a recording (use take-notes), or for subtitles or audio in a
-  different language (use translate-media).
+  Transcribe speech with Whisper. Use when asked for a transcript, subtitles, or what was said. Do not use
+  for visuals (use video-analysis), notes (use take-notes), or translation (use translate-media).
 compatibility: >
   Requires bash, ffmpeg, and one Whisper backend: whisper.cpp (whisper-cli), the Python
   faster-whisper module, a whisper or whisper-ctranslate2 CLI, or nix with WHISPER_NIX_FLAKE.
@@ -25,7 +21,7 @@ Local speech-to-text: the audio never leaves the machine. `$SKILL` is this skill
   --prompt "Fourier series, Gibbs phenomenon, Dirichlet kernel"
 ```
 
-Any ffmpeg-readable audio or video works. stdout lists only the files written (named after the input); progress and errors go to stderr. Long recordings take minutes: allow a generous timeout or run in the background.
+Any ffmpeg-readable audio or video works. stdout lists only the files written (named after the input); progress and errors go to stderr. Subtitle cues are moved off the pauses around them, so each starts with its speech; `json` keeps the recogniser's own times. Long recordings take minutes: allow a generous timeout or run in the background.
 
 Subtitles need no further step: mpv, VLC, and most players load a `.srt` that sits beside the video under the same name (`--output-dir` the video's folder). To embed them instead: `ffmpeg -i talk.mp4 -i talk.srt -map 0:v -map 0:a -map 1 -c copy -c:s mov_text -disposition:s:0 default talk.subbed.mp4` (`-c:s srt` for `.mkv`).
 

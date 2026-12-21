@@ -1,12 +1,8 @@
 ---
 name: video-analysis
 description: >
-  Understand what is visible in a video: scenes, slides, on-screen text and code, UI flows,
-  errors, and when things happen. Use when the user has a video or screen recording (mp4,
-  mov, webm, mkv, ...) and asks what it shows, wants on-screen content extracted, needs to
-  find when something appears, or wants a bug diagnosed from a recording, even if they do
-  not say "analyze." Do not use for speech-to-text alone (use audio-analysis) or for a
-  structured notes document or write-up of a recording (use take-notes).
+  Answer from what a video shows, with timestamps. Use when asked what a video or screen recording shows
+  or to read text on screen. Do not use for speech (use audio-analysis) or notes (use take-notes).
 compatibility: >
   Requires python3 3.9+ and ffmpeg/ffprobe. Video or frames are read natively when the model
   supports it; text-only models need an OpenAI-compatible multimodal API (OPENROUTER_API_KEY,

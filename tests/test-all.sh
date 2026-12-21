@@ -529,6 +529,34 @@ def test_harness_registry() -> None:
     (acme / "skills/beta").unlink(); (acme / "skills/beta").mkdir(); (acme / "skills/beta/mine.md").write_text("mine\n")
     out = bs(src, home, ah, "--no-wiki", "--force")
     assert "is not a link to" in out and (acme / "skills/beta/mine.md").read_text() == "mine\n"
+    # --uninstall takes back what install wired and nothing else: links that resolve into AGENTS_HOME and copy-mode files
+    # still identical to the managed one go; the user's own files and links, an edited copy, and the registry stay
+    _, src2, home2, ah2 = new_case("unwire")
+    (src2 / "prompts").mkdir(); (src2 / "prompts/notes.md").write_text("---\ndescription: n\n---\nbody\n")
+    for d in (".acme", ".copybox", ".copyedit", ".codex"): (home2 / d).mkdir()
+    ah2.mkdir()
+    (ah2 / "harnesses.json").write_text(json.dumps({
+        "acme": {"dir": ".acme", "instructions": "RULES.md", "prompts": "cmds", "skills": "skills"},
+        "copybox": {"dir": ".copybox", "instructions": "AGENTS.md", "prompts": "p", "copy": True},
+        "copyedit": {"dir": ".copyedit", "instructions": "AGENTS.md", "copy": True}}))
+    bs(src2, home2, ah2, "--no-wiki")
+    acme2 = home2 / ".acme"
+    (home2 / "elsewhere.md").write_text("x\n"); (acme2 / "cmds/mine.md").write_text("mine\n")
+    os.symlink(home2 / "elsewhere.md", acme2 / "cmds/foreign.md"); os.symlink(home2 / "elsewhere.md", acme2 / "skills/own")
+    with (home2 / ".copyedit/AGENTS.md").open("a") as fh: fh.write("my edit\n")
+    theirs = [acme2 / "RULES.md", acme2 / "cmds/notes.md", acme2 / "skills/alpha", acme2 / "skills/beta", home2 / ".codex/AGENTS.md"]
+    copies = [home2 / ".copybox/AGENTS.md", home2 / ".copybox/p/notes.md"]
+    snap = snapshot(home2)
+    plan = bs(src2, home2, ah2, "--uninstall", "--dry-run")
+    assert snapshot(home2) == snap and all(f"REMOVE: link {p}" in plan for p in theirs) and all(f"REMOVE: copy {p}" in plan for p in copies), plan
+    assert not any(tok in plan for tok in ("mine.md", "foreign.md", ".copyedit", "skills/own"))
+    out = bs(src2, home2, ah2, "--uninstall")
+    assert not [p for p in theirs + copies if os.path.lexists(p)] and f"removed harness link {acme2}/RULES.md" in out
+    assert (acme2 / "cmds/mine.md").read_text() == "mine\n" and (acme2 / "cmds/foreign.md").is_symlink() and (acme2 / "skills/own").is_symlink()
+    assert (home2 / ".copyedit/AGENTS.md").read_text().endswith("my edit\n") and (ah2 / "harnesses.json").is_file() and not (ah2 / "AGENTS.md").exists()
+    _, src3, home3, ah3 = new_case("unwire-keep"); (home3 / ".codex").mkdir()  # --no-harness leaves harness directories alone
+    bs(src3, home3, ah3, "--no-wiki"); bs(src3, home3, ah3, "--uninstall", "--no-harness")
+    assert (home3 / ".codex/AGENTS.md").is_symlink() and not (ah3 / "AGENTS.md").exists()
     # A broken registry stops the run before anything is written; --no-harness never reads it
     with (src / "AGENTS.md").open("a") as fh: fh.write("pending change\n")
     for bad in ({"x": {"dir": "../escape"}}, {"x": {"dir": "/abs"}}, {"x": {"dir": ".x", "instructions": "a/b"}}, {"x": {"dir": ".x", "bogus": 1}},
@@ -539,7 +567,7 @@ def test_harness_registry() -> None:
     user.write_text("{not json")
     assert "invalid JSON" in bs(src, home, ah, "--no-wiki", expect_ok=False) and "pending change" not in (ah / "AGENTS.md").read_text()
     assert "UPDATE: AGENTS.md" in bs(src, home, ah, "--no-wiki", "--no-harness") and "pending change" in (ah / "AGENTS.md").read_text()
-    ok("bootstrap harness registry: user-defined harness (instructions, prompts, skill links), null/opt-in/copy, safe failures")
+    ok("bootstrap harness registry: user-defined harness (instructions, prompts, skill links), null/opt-in/copy, safe failures, uninstall unwires only its own")
 
 
 def test_project_init() -> None:
@@ -1042,6 +1070,60 @@ def test_media_fuse() -> None:
     ok("media.py fuse: tiled sections, verified time-stamped quotes, scene timelines, SRT/VTT/JSON, audio-only & silent, rejected outlines")
 
 
+def test_media_check() -> None:
+    """A finished note is checked mechanically: the Obsidian skeleton passes in a vault that holds its files; each defect is named."""
+    good = re.search(r"^```markdown\n(.*?)^```", (SKILLS / "take-notes/references/obsidian.md").read_text(encoding="utf-8"), re.S | re.M).group(1)  # type: ignore[union-attr]
+    d = TMP / "check"; vault = d / "vault"; folder = vault / "courses/Lecture 10-notes"; note = folder / "Numerical differentiation.md"
+    (vault / ".obsidian").mkdir(parents=True); (folder / "slides").mkdir(parents=True); (vault / "media").mkdir()
+    for f in (vault / "media/Lecture 10.mp4", vault / "media/Lecture 10.srt", folder / "slides/frame_004.jpg", vault / "Slides 10.pdf"):
+        f.write_bytes(b"0")  # found by bare name anywhere in the vault, by path from the note, and by path from the vault root
+    env = with_bin(write_exec(d / "bin/ffprobe", "#!/usr/bin/env bash\necho 7722.0\n").parent)  # 2:08:42, the duration the skeleton states
+
+    def check(body: str, path: Path = note) -> subprocess.CompletedProcess[str]:
+        path.write_text(body, encoding="utf-8")
+        return run(MP + ["check", str(path)], env=env, cwd=d)
+
+    # A clip embed may carry a range; a link in a table escapes its |; note names with dots are not files; code is never read as a link
+    r = check(good + "\n![[Lecture 10.mp4#t=12:40,13:25|400]]\n\n| [[Lecture 10.mp4#t=00:10\\|00:10]] | intro |\n\n[[#^forward-difference]] · [[Lecture 09.2]]\n\n"
+              "```text\n[[missing.mp4#t=99:99|x]] ^forward-difference\n```\n\nInline `[[gone.jpg]]` stays code.\n")
+    assert r.returncode == 0 and r.stdout.strip().endswith("9 time links, 15 files, 1 block IDs, 0 problems"), r.stdout + r.stderr
+    for mutate, token in (
+            (lambda t: t.replace("#t=03:42|03:42", "#t=03:42|03:24"), "the label says 03:24 but the link goes to 03:42"),
+            (lambda t: t.replace("#t=02:10|\u25b6 02:10", "#t=2:10|\u25b6 2:10"), "#t=2:10: write the time as MM:SS, H:MM:SS, or seconds"),
+            (lambda t: t.replace("\u25b6 15:17 \u2013 1:02:40", "\u25b6 15:17 \u2013 14:00"), "the range 15:17 \u2013 14:00 ends before it starts"),
+            (lambda t: t.replace("#t=09:48|09:48", "#t=2:09:48|2:09:48"), "2:09:48 is past the end of Lecture 10.mp4 (2:08:42)"),
+            (lambda t: t.replace("#t=02:10|\u25b6 02:10", "#t=02:10,02:30|\u25b6 02:10"), "link the start only"),
+            (lambda t: t.replace("frame_004.jpg", "frame_999.jpg"), "slides/frame_999.jpg is neither beside the note nor in the vault"),
+            (lambda t: t.replace("[[#Central difference]]", "[[#Central differences]]"), "no heading 'Central differences' in this note"),
+            (lambda t: t + "\n^forward-difference\n", "block ID ^forward-difference is already used on line"),
+            (lambda t: t.replace("\n\n^forward-difference\n", "\n^forward-difference\n"), "^forward-difference needs a blank line before and after it"),
+            (lambda t: t + "\n[[#^nowhere]]\n", "no block ^nowhere in this note"),
+            (lambda t: t + "\n```python\nprint(1)\n", "this code fence is never closed"),
+            (lambda t: t + "\n$$x^2\n", "display math `$$` is never closed"),
+            (lambda t: t.split("\n", 1)[1], "the frontmatter is missing or never closed")):
+        assert mutate(good) != good, token
+        r = check(mutate(good))
+        assert r.returncode == 1 and f"{note.name}:" in r.stderr and token in r.stderr and "Traceback" not in r.stderr, (token, r.stderr)
+    # A plain Markdown note: relative images must exist, web links are left alone, ranges are held to the stated duration
+    md = d / "plain/Talk.md"; (md.parent / "slides").mkdir(parents=True); (md.parent / "slides/frame_017.jpg").write_bytes(b"0")
+    plain = ('---\ntitle: "Talk"\nduration: "21:05"\n---\n\n## Intro\n\n\u25b6 00:00 \u2013 12:40\n\n![Fourier coefficients](slides/frame_017.jpg)\n\n'
+             "See [the talk](https://youtu.be/abc?t=760) and [the docs](https://example.org/a.html).\n\n## Next\n\n\u25b6 12:40 \u2013 21:05\n")
+    r = check(plain, md)
+    assert r.returncode == 0 and "0 time links, 1 files, 0 block IDs, 0 problems" in r.stdout, r.stdout + r.stderr
+    for mutate, token in ((lambda t: t.replace("frame_017", "frame_018"), "slides/frame_018.jpg does not exist beside the note"),
+                          (lambda t: t.replace("12:40 \u2013 21:05", "12:40 \u2013 10:05"), "the range 12:40 \u2013 10:05 ends before it starts"),
+                          (lambda t: t.replace("12:40 \u2013 21:05", "12:40 \u2013 25:00"), "after the stated duration (21:05)")):
+        r = check(mutate(plain), md)
+        assert r.returncode == 1 and token in r.stderr, (token, r.stderr)
+    # Several notes in one call; a missing one is a clean error
+    check(good); check(plain, md)
+    r = run(MP + ["check", str(note), str(md)], env=env, cwd=d)
+    assert r.returncode == 0 and len(r.stdout.splitlines()) == 2, r.stdout + r.stderr
+    r = run(MP + ["check", str(note), str(d / "none.md")], env=env, cwd=d)
+    assert r.returncode != 0 and "note not found" in r.stderr and "Traceback" not in r.stderr
+    ok("media.py check: time links (grammar, label, range, length), files as Obsidian resolves them, block IDs, headings, fences; Markdown notes")
+
+
 def test_media_analyze() -> None:
     h = run(MP + ["analyze", "--help"]).stdout
     for tok in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "VIDEO_API_BASE", "VIDEO_API_KEY", "VIDEO_MODEL", "~google/gemini-flash-latest"):
@@ -1262,6 +1344,44 @@ class WhisperModel:
     assert r.returncode == 1 and r.stdout.startswith("ffmpeg   missing") and "backend  missing: Install whisper-cli" in r.stdout and "NIX_RAN" not in r.stderr
     r = run([tr, "--check"], env=clean_env(WHISPER_NIX_FLAKE="example#whisper", WHISPER_MODEL_DIR=str(mdir), WHISPER_MODEL="base", PATH=str(b_nix)))
     assert r.returncode == 1 and "backend  whisper.cpp through nix run example#whisper" in r.stdout and f"model    {mdir}/ggml-base.bin" in r.stdout and "NIX_RAN" not in r.stderr
+    # Cue timing: a recogniser stretches a cue across the pause around it. srt and vtt cues are moved onto the speech, json
+    # keeps the raw times, a text line that merely contains "-->" is left alone, and an unfinished last pause is ignored.
+    b_sn, o_sn = mkbin("snap"), TMP / "osnap"
+    os.symlink(shutil.which("awk"), b_sn / "awk")  # type: ignore[arg-type]
+    write_exec(b_sn / "ffprobe", "#!/usr/bin/env bash\necho pcm_s16le,16000,1\n")
+    (TMP / "quiet.txt").write_text("".join(f"[silencedetect @ 0x1] silence_start: {lo}\n[silencedetect @ 0x1] silence_end: {hi} | silence_duration: 1\n"
+                                           for lo, hi in ((5.5, 20.2), (26.6, 45.2), (54.03, 70.2))) + "[silencedetect @ 0x1] silence_start: 76.3\n")
+    write_exec(b_sn / "ffmpeg", f'#!/usr/bin/env bash\n[[ "$*" == *silencedetect* ]] && cat "{TMP}/quiet.txt" >&2\nexit 0\n')
+    raw = [("00:00:00,000", "00:00:08,000", "first"), ("00:00:08,000", "00:00:26,500", "second"),
+           ("00:00:30,000", "00:00:54,040", "a --> b"), ("00:01:00,000", "00:01:16,000", "fourth")]
+    want = [("00:00:00,000", "00:00:06,000"), ("00:00:20,100", "00:00:26,500"), ("00:00:45,100", "00:00:54,040"), ("00:01:10,100", "00:01:16,000")]
+    (TMP / "raw.srt").write_text("".join(f"{i}\n{s} --> {e}\n {t}\n\n" for i, (s, e, t) in enumerate(raw, 1)))
+    (TMP / "raw.vtt").write_text("WEBVTT\n\n" + "".join(f"{s.replace(',', '.')} --> {e.replace(',', '.')} align:start\n {t}\n\n" for s, e, t in raw))
+    write_exec(b_sn / "whisper-cli", '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == "-of" ]] && of="$2"; shift; done\n'
+               f'cat "{TMP}/raw.srt" > "$of.srt"; cat "{TMP}/raw.vtt" > "$of.vtt"; echo "{{}}" > "$of.json"; echo text > "$of.txt"\n')
+    r = run([tr, "-m", str(model), "-f", "all", "-o", str(o_sn), str(wav)], env=clean_env(PATH=str(b_sn)))
+    assert r.returncode == 0, r.stderr
+    assert (o_sn / "s.srt").read_text() == "".join(f"{i}\n{s} --> {e}\n{t}\n\n" for i, ((s, e), (_, _, t)) in enumerate(zip(want, raw), 1))
+    assert (o_sn / "s.vtt").read_text() == "WEBVTT\n\n" + "".join(f"{s.replace(',', '.')} --> {e.replace(',', '.')} align:start\n{t}\n\n" for (s, e), (_, _, t) in zip(want, raw))
+    assert (o_sn / "s.json").read_text() == "{}\n" and (o_sn / "s.txt").read_text() == "text\n"
+    # `subs.py join --media` applies the same rule: the same cues over the same pauses land on the same times
+    w_sn, env_sn = TMP / "wsnap", clean_env(PATH=f"{b_sn}:{os.environ['PATH']}")
+    (TMP / "clean.srt").write_text((TMP / "raw.srt").read_text().replace("\n ", "\n"))
+    assert run(SP + ["split", str(TMP / "clean.srt"), "--out", str(w_sn)], env=env_sn).returncode == 0
+    (w_sn / "01.xx.txt").write_text((w_sn / "01.txt").read_text())
+    r = run(SP + ["join", str(TMP / "clean.srt"), "--from", str(w_sn), "--lang", "xx", "--media", str(wav), "--out", str(TMP / "joined.srt")], env=env_sn)
+    assert r.returncode == 0 and re.findall(r"^(\d\S+) --> (\d\S+)$", (TMP / "joined.srt").read_text(), re.M) == want, r.stdout + r.stderr
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):  # real ffmpeg: two tone bursts (2-4 s and 9-11 s) in 13 s of silence
+        b_rs, o_rs, tone = mkbin("realsnap", with_ffmpeg=True), TMP / "orealsnap", TMP / "bursts.wav"
+        os.symlink(shutil.which("awk"), b_rs / "awk")  # type: ignore[arg-type]
+        run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)*(between(t\\,2\\,4)+between(t\\,9\\,11)):d=13:s=16000",
+             "-ac", "1", "-c:a", "pcm_s16le", str(tone)])
+        write_exec(b_rs / "whisper-cli", '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == "-of" ]] && of="$2"; shift; done\n'
+                   'printf "1\\n00:00:00,000 --> 00:00:04,200\\n one\\n\\n2\\n00:00:04,200 --> 00:00:11,200\\n two\\n" > "$of.srt"\n')
+        r = run([tr, "-m", str(model), "-o", str(o_rs), str(tone)], env=clean_env(PATH=str(b_rs)))
+        got = re.findall(r"^(\d\S+) --> (\d\S+)$", (o_rs / "bursts.srt").read_text(), re.M) if r.returncode == 0 else []
+        secs = [[int(t[3:5]) * 60 + float(t[6:].replace(",", ".")) for t in pair] for pair in got]
+        assert len(secs) == 2 and all(abs(a - b) < 0.05 for a, b in zip(secs[0] + secs[1], (1.9, 4.2, 8.9, 11.2))), (r.stderr, got)
     # A backend that exits 0 without writing is an error, never a phantom transcript; an empty transcript is flagged
     b_none = mkbin("none", True); write_exec(b_none / "whisper-cli", "#!/usr/bin/env bash\nexit 0\n")
     r = run([tr, "-m", str(model), "-o", str(TMP / "onone"), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
@@ -1351,7 +1471,7 @@ class WhisperModel:
         if child_pid is not None:
             try: os.kill(child_pid, signal.SIGKILL)
             except ProcessLookupError: pass
-    ok("transcribe: paths-only stdout, whisper.cpp indent fix, missing/empty output, WHISPER_MODEL_DIR, faster_whisper, --denoise, no implicit nix, vulkan ICD, signal cleanup")
+    ok("transcribe: paths-only stdout, whisper.cpp indent fix, missing/empty output, WHISPER_MODEL_DIR, faster_whisper, --denoise, --check, cue snap (parity with subs.py), no implicit nix, vulkan ICD, signal cleanup")
 
 
 def test_subs() -> None:
@@ -1451,7 +1571,20 @@ def test_subs() -> None:
     assert (d / "voice.srt").read_text() == ("1\n00:00:00,000 --> 00:00:04,000\nThis sentence is cut across two cues.\n\n2\n00:00:04,100 --> 00:00:06,000\nA new one\n\n"
                                              "3\n00:00:08,000 --> 00:00:09,000\nafter a pause.\n\n")
     assert run(SP + ["script", str(sc), "--out", str(d / "voice2.srt"), "--max-chars", "10"]).returncode == 0 and (d / "voice2.srt").read_text().count("-->") == 4
+    # Several speakers: a cue that opens with the name of a speaker in the brief ("Name: ...") starts a new line of the voice script
+    cast = d / "cast.json"
+    cast.write_text(json.dumps({"speakers": [{"name": "Ana", "gender": "female", "voice": "amy"}, {"name": "Marko", "voice": "joe"}, {"name": "Guest"}]}))
+    duo = d / "duo.srt"
+    duo.write_text("1\n00:00:00,000 --> 00:00:02,000\nAna: We continue\n\n2\n00:00:02,000 --> 00:00:04,000\nMarko: I disagree,\n\n"
+                   "3\n00:00:04,000 --> 00:00:06,000\nand here is why.\n")
+    assert run(SP + ["script", str(duo), "--out", str(d / "duo1.srt")]).returncode == 0 and (d / "duo1.srt").read_text().count("-->") == 1
+    assert run(SP + ["script", str(duo), "--out", str(d / "duo2.srt"), "--brief", str(cast)]).returncode == 0
+    assert re.findall(r"\n(\D.*)\n", (d / "duo2.srt").read_text()) == ["Ana: We continue", "Marko: I disagree, and here is why."]
+    (d / "badcast.json").write_text('{"speakers": ["Ana"]}')
+    r = run(SP + ["script", str(duo), "--out", str(d / "duo3.srt"), "--brief", str(d / "badcast.json")])
+    assert r.returncode != 0 and '"speakers"' in r.stderr and "Traceback" not in r.stderr
     for args, tok in ((["speak", str(sc), "--tts", "say", "--out", str(d / "x.wav")], "--tts must contain {out}"),
+                      (["speak", str(sc), "--tts", "say {out}", "--voice", "amy", "--out", str(d / "x.wav")], "--voice needs {voice}"),
                       (["speak", str(sc), "--tts", "say {out}", "--duck", "99", "--out", str(d / "x.wav")], "--duck"),
                       (["script", str(sc), "--out", str(sc)], "must differ")):
         r = run(SP + args)
@@ -1480,10 +1613,23 @@ def test_subs() -> None:
         r = run(SP + ["speak", str(vs), "--tts", engine, "--media", str(d / "bed.wav"), "--out", str(d / "mix.m4a")], timeout=120)
         assert r.returncode == 0 and r.stdout.splitlines()[1] == "lines spoken: 4, hurried: 1, too long: 1", r.stdout + r.stderr
         assert abs(float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(d / "mix.m4a")]).stdout) - 22.0) < 0.3
+        # A voice per speaker: the name picks the voice and is not spoken; a speaker without one, a label the brief does not
+        # know, and an unlabelled line all get --voice; a line left without any voice stops the run before anything is spoken
+        log, tts2 = d / "tts.log", d / "tts2.py"
+        tts2.write_text(MOCK_TTS.replace("text = sys.stdin.read().strip()", f'text = sys.stdin.read().strip(); open({str(log)!r}, "a").write(sys.argv[2] + "|" + text + "\\n")'))
+        (d / "cast.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nAna: Hello there.\n\n2\n00:00:02,000 --> 00:00:03,000\nMARKO:  Hi.\n\n"
+                                    "3\n00:00:04,000 --> 00:00:05,000\nGuest: Me too.\n\n4\n00:00:06,000 --> 00:00:07,000\nNote: keep this.\n\n"
+                                    "5\n00:00:08,000 --> 00:00:09,000\nPlain line.\n")
+        engine2 = f"{sys.executable} -B {tts2} {{out}} {{voice}}"
+        r = run(SP + ["speak", str(d / "cast.srt"), "--tts", engine2, "--brief", str(cast), "--out", str(d / "cast0.wav")], timeout=120)
+        assert r.returncode != 0 and "line 3 (00:04) has no voice" in r.stderr and not log.exists()
+        r = run(SP + ["speak", str(d / "cast.srt"), "--tts", engine2, "--brief", str(cast), "--voice", "dflt", "--out", str(d / "cast.wav")], timeout=120)
+        assert r.returncode == 0 and r.stdout.splitlines()[1].startswith("lines spoken: 5, hurried: 0, too long: 0, voices: 3 "), r.stdout + r.stderr
+        assert log.read_text().splitlines() == ["amy|Hello there.", "joe|Hi.", "dflt|Me too.", "dflt|Note: keep this.", "dflt|Plain line."]
         (d / "fail.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nFAIL here\n")
         r = run(SP + ["speak", str(d / "fail.srt"), "--tts", engine, "--out", str(d / "f.wav")])
         assert r.returncode != 0 and "the TTS command failed on line 1 (00:01)" in r.stderr and "engine down" in r.stderr and "Traceback" not in r.stderr
-    ok("subs.py: passages with context, join on source timings (silence snap, split, wrap, glossary/keep/number/speed checks), translit, voice script and speak")
+    ok("subs.py: passages with context, join on source timings (silence snap, split, wrap, glossary/keep/number/speed checks), translit, voice script and speak, a voice per speaker")
 
 
 MOCK_TTS = """import math, struct, sys, wave
@@ -1568,7 +1714,9 @@ def test_standalone_skills() -> None:
     (root / "outline-example.json").write_text(example[0])
     blocks.insert(4, f'cp "{root / "outline-example.json"}" "$WORK/outline.json"')
     inline = documented("take-notes")
-    assert [sum(f"media.py\" {sub} " in c for c in inline) for sub in ("analyze", "clip", "mux")] == [1, 1, 1] and len(inline) == 3
+    assert [sum(f"media.py\" {sub} " in c for c in inline) for sub in ("analyze", "clip", "check", "mux")] == [1, 1, 1, 1] and len(inline) == 4
+    (media.parent / "recording-notes").mkdir()  # the note a model would have written by the time the step-5 gate runs `check`
+    (media.parent / "recording-notes/Fourier Series.md").write_text("---\ntitle: Fourier Series\n---\n\n## Why decompose a signal?\n\n\u25b6 00:00 \u2013 25:00\n")
     with ApiServer() as api:
         script(blocks + inline, {**env, "VIDEO_API_BASE": api.base()}, cwd)
         assert [len(body["messages"][0]["content"]) for body in api.bodies] == [3]  # two keyframes + the prompt
@@ -1677,9 +1825,14 @@ def test_obsidian_definition() -> None:
     defined = re.findall(r"^\s+\| `\[!([a-z]+)\]-?` \|", text, re.M)
     assert len(defined) == len(set(defined)) == 10 and set(re.findall(r"^> \[!([a-z]+)\]", note, re.M)) <= set(defined)
     assert re.search(r"\n\n\^[a-z0-9-]+\n\n", note)
+    # The series page is a Bases block over properties the skeleton defines, in episode order
+    base = re.search(r"^ +```base\n(.*?)^ +```", text, re.S | re.M)
+    assert base and "filters: 'series == this'" in base.group(1) and re.search(r"sort:\n +- property: episode\n +direction: ASC", base.group(1))
+    order = re.findall(r"^ +- ([a-z.]+)$", base.group(1), re.M)
+    assert order[0] == "episode" and "file.name" in order and set(order) - {"file.name"} <= set(props), order
     mod = load_media_module()
     assert all(player_time.fullmatch(mod.clock(t)) for t in (0, 9, 59, 60, 599, 3599, 3600, 45296, 86399))
-    ok("Obsidian note definition: example obeys its own rules; clock() matches the player's time grammar")
+    ok("Obsidian note definition: example obeys its own rules; series page from properties; clock() matches the player's time grammar")
 
 
 def test_real_repo_install() -> None:
@@ -1746,7 +1899,7 @@ def test_repo_hygiene() -> None:
         assert keys[:2] == ["name", "description"] and set(keys) <= {"name", "description", "compatibility"}, (sm, keys)
         assert re.search(rf"^name:\s*{re.escape(sk_dir.name)}\s*$", fm.group(1), re.M), sm
         desc = " ".join(re.search(r"^description:(.*?)(?=^[A-Za-z_-]+:|\Z)", fm.group(1), re.S | re.M).group(1).replace(">", "", 1).split())  # type: ignore[union-attr]
-        assert "Use when" in desc and "Do not use" in desc and len(desc) <= 1024, (sm, len(desc))
+        assert "Use when" in desc and "Do not use" in desc and len(desc) <= (200 if sk_dir.name in MEDIA_SKILLS else 1024), (sm, len(desc))
         assert len(txt.splitlines()) <= 160, f"{sm} exceeds the 160-line skill budget"
     routes = {"audio-analysis": ("video-analysis", "take-notes", "translate-media"), "video-analysis": ("audio-analysis", "take-notes"),
               "take-notes": ("audio-analysis", "video-analysis"), "translate-media": ("audio-analysis", "take-notes")}
@@ -1783,6 +1936,7 @@ def main() -> int:
         test_media_clip()
         test_media_mux()
         test_media_fuse()
+        test_media_check()
         test_media_analyze()
         test_transcribe()
         test_subs()

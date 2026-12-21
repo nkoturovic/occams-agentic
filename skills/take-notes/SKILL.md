@@ -1,13 +1,8 @@
 ---
 name: take-notes
 description: >
-  Turn a recorded lecture, talk, tutorial, demo, meeting, interview, or podcast (video or
-  audio, optionally with companion slides) into a structured, timestamped Markdown or
-  Obsidian notes document grounded in its transcript and on-screen content. Use when the
-  user asks for lecture, study, meeting, or podcast notes, or for a write-up or written
-  summary of a recording. Do not use for a bare transcript, subtitles, or a quick question
-  about what was said (use audio-analysis), or for one-off questions about what a video
-  shows (use video-analysis).
+  Timestamped notes from a recording. Use when asked for lecture, talk, meeting, or podcast notes, or a
+  write-up. Do not use for transcripts (use audio-analysis) or visuals (use video-analysis).
 compatibility: >
   Requires bash, python3 3.9+, ffmpeg/ffprobe, and a Whisper backend (whisper.cpp,
   faster-whisper, or a whisper CLI) unless a transcript already exists. Frames are read
@@ -120,7 +115,7 @@ Callouts accent prose, never replace it, and quotes are only those `fuse` verifi
 | Meeting, interview | `meeting-notes` | who said what, decisions, action items (owner, due date), open questions | open with `## Decisions & Action Items` and `## Open Questions` |
 | Podcast, audio essay | `podcast-notes` | thesis, arguments, stories, notable quotes, works mentioned | thematic sections; `## Mentioned` list |
 
-**Gate:** every section has substantive prose, every embedded frame exists in `$OUT/slides/`, and all math and code fences are closed.
+**Gate:** every section has substantive prose, and `python3 "$SKILL/scripts/media.py" check "$OUT"/*.md` exits 0: it verifies every time link, linked or embedded file, block ID, and fence.
 
 ## 6. Review
 
@@ -128,7 +123,7 @@ Give the note to an independent reviewer with fresh context (a subagent or separ
 
 1. **Grounded** — in at least three sections, every claim, quote, formula, and described visual traces to a transcript line or a frame, or is marked `Editor:`.
 2. **Complete** — all outline sections in order with correct time ranges; no thin sections; genre blocks, Summary, and Related present.
-3. **Renders** — frontmatter parses, every embed and link resolves, LaTeX and code are valid, no placeholders remain.
+3. **Renders** — `check` still passes, LaTeX and code are valid, no placeholders remain.
 
 Findings are `MUST-FIX`, `SHOULD-FIX`, or `NIT`. Fix and re-review until the verdict is `APPROVE` with no open `MUST-FIX`.
 

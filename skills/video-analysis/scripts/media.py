@@ -6,6 +6,7 @@
   clip     size-bounded MP4 excerpt of a time range
   fuse     outline + transcript + scenes -> one evidence bundle per section
   mux      one playable file: the recording + subtitle and audio tracks + a chapter per section
+  check    verify a finished note: time links, linked and embedded files, block IDs, fences
   analyze  describe a video or images through an OpenAI-compatible multimodal API
 
 Only `analyze` uses the network. Times accept seconds, MM:SS, or HH:MM:SS.
@@ -13,7 +14,7 @@ Only `analyze` uses the network. Times accept seconds, MM:SS, or HH:MM:SS.
 
 from __future__ import annotations
 
-import argparse, base64, bisect, json, math, os, re, shutil, statistics, subprocess, sys, tempfile, unicodedata
+import argparse, base64, bisect, glob, json, math, os, re, shutil, statistics, subprocess, sys, tempfile, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -30,6 +31,10 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CUE_RE = re.compile(r"(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[ \t]*-->[ \t]*(\d{1,2}:\d{2}(?::\d{2})?[,.]\d+)[^\n]*\n(.*?)(?=\n[ \t]*\n|\Z)", re.S)
 TAG_RE = re.compile(r"<[^>]*>|\{\\[^}]*\}")
 OWN_KEYS = {"id", "start", "end", "start_time", "end_time", "quotes", "timeline"}  # section fields that fuse computes
+LINKED = {*IMAGE_MIME, *VIDEO_MIME, ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".srt", ".vtt", ".pdf"}  # link targets that are files
+WIKI_RE = re.compile(r"(!?)\[\[([^\]\[|#\n]*)(?:#([^\]\[|\n]*))?(?:\|([^\]\[\n]*))?\]\]")  # [[target#fragment|label]], ! when embedded
+MDLINK_RE = re.compile(r"\[[^\]\n]*\]\(<?([^)>\s]+)>?(?:\s+\"[^\"\n]*\")?\)")
+SHOWN = r"(?<![\d:])(?:\d+:)?[0-5]\d:[0-5]\d(?![\d:])"  # a time as a note shows it: MM:SS, or H:MM:SS past the hour
 
 
 # -- shared helpers --------------------------------------------------------
@@ -478,6 +483,112 @@ def cmd_mux(a: argparse.Namespace) -> int:
     return 0
 
 
+# -- check -----------------------------------------------------------------
+
+def check_note(note: Path) -> tuple[list[str], str]:
+    """(problems, tally) for one finished note. Files resolve as Obsidian resolves them: from the note, from the vault
+    root, or by bare name anywhere in the vault. Times are held to the length of the recording they link."""
+    try:
+        raw = note.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, ValueError) as e:
+        die(f"cannot read {note}: {e}")
+    root = next((d for d in note.parents if (d / ".obsidian").is_dir()), note.parent)
+    found: dict[str, Path | None] = {}
+    spans: dict[Path, float | None] = {}
+    problems: list[tuple[int, str]] = []
+
+    def bad(n: int, msg: str) -> None:
+        problems.append((n, msg))
+
+    def find(target: str) -> Path | None:
+        if target not in found:
+            here = [p for p in (note.parent / target, root / target) if p.exists()]
+            found[target] = here[0] if here else None if "/" in target else next(iter(root.rglob(glob.escape(target))), None)
+        return found[target]
+
+    def length(path: Path | None) -> float | None:
+        if path and path not in spans:
+            res = run("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)) if shutil.which("ffprobe") else None
+            spans[path] = float(res.stdout) if res and res.returncode == 0 and re.fullmatch(NUM, res.stdout.strip()) else None
+        return spans.get(path)
+
+    close = next((i for i, line in enumerate(raw[1:], 1) if line.strip() == "---"), 0) if raw and raw[0].strip() == "---" else 0
+    if not close:
+        bad(1, "the frontmatter is missing or never closed")
+    stated = next((m.group(1) for line in raw[1:close] if (m := re.fullmatch(rf"duration:\s*\"?({SHOWN}|{NUM})\"?\s*", line))), None)
+    lines, fence = [], 0  # the text outside code, line for line
+    for n, line in enumerate(raw, 1):
+        mark = re.match(r"[\s>]*(```|~~~)", line)
+        fence = (0 if fence else n) if mark else fence
+        lines.append("" if fence or mark else re.sub(r"`[^`\n]*`", "", line))
+    if fence:
+        bad(fence, "this code fence is never closed")
+    if sum(line.count("$$") for line in lines) % 2:
+        bad(max(n for n, line in enumerate(lines, 1) if "$$" in line), "display math `$$` is never closed")
+
+    headings = {m.group(1).strip().casefold() for line in lines if (m := re.match(r"#{1,6}\s+(.+)", line))}
+    ids: dict[str, int] = {}
+    for n, line in enumerate(lines, 1):
+        if m := re.search(r"(?:^|\s)\^([A-Za-z0-9-]+)\s*$", line):
+            if m.group(1) in ids:
+                bad(n, f"block ID ^{m.group(1)} is already used on line {ids[m.group(1)]}")
+            ids.setdefault(m.group(1), n)
+            if line.strip() == f"^{m.group(1)}" and any(lines[i].strip() for i in (n - 2, n) if 0 <= i < len(lines)):
+                bad(n, f"^{m.group(1)} needs a blank line before and after it")
+
+    times = files = 0
+    for n, line in enumerate(lines, 1):
+        for m in WIKI_RE.finditer(line):
+            embed, label = m.group(1), m.group(4) or ""
+            target, frag = ((m.group(i) or "").rstrip("\\").strip() for i in (2, 3))  # in a table the | of a link is written \|
+            if Path(target).suffix.lower() in LINKED:
+                files += 1
+                if not find(target):
+                    bad(n, f"{target} is neither beside the note nor in the vault")
+                if not frag.startswith("t="):
+                    continue
+                times += 1
+                span, shown, end = frag[2:].split(","), re.findall(SHOWN, label), length(find(target))
+                if len(span) > 2 or not all(re.fullmatch(rf"{NUM}|{SHOWN}", t) for t in span):
+                    bad(n, f"#{frag}: write the time as MM:SS, H:MM:SS, or seconds")
+                    continue
+                at = [seconds(t) for t in span] + [seconds(t) for t in shown[1:2]]  # link start, clip end, section end
+                if len(span) == 2 and not (embed and at[0] < at[1]):
+                    bad(n, f"#{frag}: link the start only; a start,end range belongs in an embedded clip")
+                if shown and int(seconds(shown[0])) != int(at[0]):
+                    bad(n, f"the label says {shown[0]} but the link goes to {span[0]}")
+                if shown[1:] and at[-1] <= at[0]:
+                    bad(n, f"the range {shown[0]} – {shown[1]} ends before it starts")
+                if end and max(at) > end + 1:
+                    bad(n, f"{clock(max(at))} is past the end of {target} ({clock(end)})")
+            elif target in ("", note.stem) and frag.startswith("^"):
+                if frag[1:] not in ids:
+                    bad(n, f"no block ^{frag[1:]} in this note")
+            elif target in ("", note.stem) and frag and frag.split("#")[-1].strip().casefold() not in headings:
+                bad(n, f"no heading {frag!r} in this note")
+        rest = WIKI_RE.sub("", line)
+        for url in MDLINK_RE.findall(rest):
+            if not re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|#", url):  # a relative path, not a URL or an anchor
+                files += 1
+                if not (note.parent / urllib.parse.unquote(re.split(r"[#?]", url)[0])).exists():
+                    bad(n, f"{url} does not exist beside the note")
+        for lo, hi in re.findall(rf"▶\s*({SHOWN})\s*[–—-]\s*({SHOWN})", rest):  # a section range written as plain text
+            if not seconds(lo) < seconds(hi) <= (seconds(stated) + 1 if stated else math.inf):
+                bad(n, f"the range {lo} – {hi} ends before it starts, or after the stated duration ({stated})")
+    return [f"{note.name}:{n}: {msg}" for n, msg in sorted(problems)], f"{times} time links, {files} files, {len(ids)} block IDs"
+
+
+def cmd_check(a: argparse.Namespace) -> int:
+    failed: list[str] = []
+    for raw in a.notes:
+        problems, tally = check_note(existing(raw, "note").resolve())
+        failed += problems
+        print(f"{raw}: {tally}, {len(problems)} problems")
+    if failed:
+        die("fix the note, then check again:\n  " + "\n  ".join(failed))
+    return 0
+
+
 # -- analyze ---------------------------------------------------------------
 
 def resolve_endpoint() -> tuple[str, str]:
@@ -573,7 +684,7 @@ def cmd_analyze(a: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(prog="media.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True, metavar="{probe,scenes,clip,fuse,mux,analyze}")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="{probe,scenes,clip,fuse,mux,check,analyze}")
 
     s = sub.add_parser("probe", help="print media facts as JSON")
     s.add_argument("media", help="audio or video file")
@@ -615,6 +726,10 @@ def main() -> int:
     s.add_argument("--chapters", help="index.json from `fuse`: one chapter per section")
     s.add_argument("--out", required=True, help="new .mkv (holds any codec) or .mp4/.m4v/.mov")
     s.set_defaults(func=cmd_mux)
+
+    s = sub.add_parser("check", help="verify a finished note: time links, linked and embedded files, block IDs, fences")
+    s.add_argument("notes", nargs="+", metavar="NOTE", help="Markdown or Obsidian note written from a recording")
+    s.set_defaults(func=cmd_check)
 
     s = sub.add_parser("analyze", help="ask a multimodal API about one video or several images",
                        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=(

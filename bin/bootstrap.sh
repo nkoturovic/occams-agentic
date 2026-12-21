@@ -143,7 +143,35 @@ def resolve_home(repo_root: str) -> tuple[Path, Path, Path, Path]:
     return ah, md, md / "manifest.json", md / "backups"
 
 
-def run_uninstall(ah: Path, mdir: Path, mfile: Path, dry_run: bool) -> int:
+def real_dir(base: Path, rel: str) -> Path | None:
+    """base/rel when every component is a real directory: never follow a link out of base."""
+    for part in rel.split("/"):
+        base = base / part
+        if lstat_mode(base)[0] != "dir": return None
+    return base
+
+
+def wired(repo: Path, ah: Path, managed: dict[str, str]) -> list[tuple[str, Path]]:
+    """What install put into harness directories, for --uninstall to take back: a symlink that resolves to a managed
+    file or skill inside AGENTS_HOME, or a copy-mode file still identical to the managed one. Anything else is the user's."""
+    home, out = os.environ.get("HOME", ""), []
+    prompts = sorted(rel for rel in managed if re.fullmatch(r"prompts/[^/]+\.md", rel))
+    skills = sorted({rel.split("/")[1] for rel in managed if re.fullmatch(r"skills/[^/]+/SKILL\.md", rel)})
+    for h in (load_harnesses(repo / "harnesses.json", ah / "harnesses.json") if home else {}).values():
+        root = real_dir(Path(os.path.expanduser(home)), h["dir"])
+        if not root: continue
+        pairs = [(root / h["instructions"], "AGENTS.md")] if "instructions" in h else []
+        if "prompts" in h and (pdir := real_dir(root, h["prompts"])): pairs += [(pdir / Path(rel).name, rel) for rel in prompts]
+        if "skills" in h and (sdir := real_dir(root, h["skills"])): pairs += [(sdir / sk, f"skills/{sk}") for sk in skills]
+        for dest, rel in pairs:
+            kind = lstat_mode(dest)[0]
+            if kind == "link" and os.path.realpath(os.path.join(str(dest.parent), os.readlink(dest))) == str(ah / rel): out.append(("link", dest))
+            elif kind == "reg" and h.get("copy") and sha256_file(dest) == managed.get(rel): out.append(("copy", dest))
+    return out
+
+
+def run_uninstall(repo: Path, ah: Path, mdir: Path, mfile: Path, args: argparse.Namespace) -> int:
+    dry_run = args.dry_run
     state, _, managed = read_manifest(mfile)
     if state != "ok": die(f"cannot uninstall: manifest is {state} — refusing to delete without a valid v2 manifest")
     home_s, problems, plan = str(ah), [], []
@@ -159,9 +187,11 @@ def run_uninstall(ah: Path, mdir: Path, mfile: Path, dry_run: bool) -> int:
     if problems:
         for pr in problems: print(f"refusing: {pr}", file=sys.stderr)
         die("uninstall aborted — nothing was deleted")
+    links = [] if args.no_harness else wired(repo, ah, managed)
     if dry_run:
         print("Mode: dry-run uninstall — plan only; nothing will be deleted")
         for kind, rel, _ in plan: print(f"REMOVE: {kind} {rel}")
+        for kind, dest in links: print(f"REMOVE: {kind} {dest}")
         print("REMOVE: .occams-agentic/ (manifest and backups)")
         return 0
     dirs: set[Path] = set()
@@ -175,6 +205,11 @@ def run_uninstall(ah: Path, mdir: Path, mfile: Path, dry_run: bool) -> int:
         if d.is_dir() and not d.is_symlink():
             try: d.rmdir()
             except OSError: pass
+    for kind, dest in links:
+        try:
+            os.unlink(dest); print(f"removed harness {kind} {dest}")
+        except OSError as e:
+            print(f"WARNING: could not remove {dest}: {e}", file=sys.stderr)
     shutil.rmtree(mdir)
     print("removed .occams-agentic/ (manifest and backups)\nUninstall complete (wiki/, repos/, scratch/, and unmanaged files preserved).")
     return 0
@@ -518,10 +553,10 @@ def main() -> int:
     for flag, h in (
         ("--update", "Alias for install (idempotent in-place update)"),
         ("--dry-run", "Print planned actions; write nothing"),
-        ("--uninstall", "Remove managed files and .occams-agentic/ (keeps wiki/repos/scratch)"),
+        ("--uninstall", "Remove managed files, .occams-agentic/, and the harness links to them (keeps wiki/repos/scratch)"),
         ("--force", "Overwrite conflicting harness files (backing up first)"),
         ("--no-wiki", "Skip install-once wiki template bootstrap"),
-        ("--no-harness", "Skip wiring installed harness directories"),
+        ("--no-harness", "Leave harness directories alone: no wiring on install, no unlinking on uninstall"),
         ("--claude", "Alias for --with claude: wire ~/.claude/CLAUDE.md when ~/.claude/ exists"),
         ("--version", "Print version and exit"),
     ):
@@ -532,7 +567,7 @@ def main() -> int:
     if args.uninstall and args.update: die("--uninstall cannot be combined with --update")
     ah, mdir, mfile, bdir = resolve_home(str(repo))
     print(f"occams-agentic v{ver} bootstrap\nTarget: {ah}")
-    if args.uninstall: return run_uninstall(ah, mdir, mfile, args.dry_run)
+    if args.uninstall: return run_uninstall(repo, ah, mdir, mfile, args)
     if args.update: print("Mode: update (--update is an alias for install; install is idempotent)")
     if args.dry_run: print("Mode: dry-run — plan only; nothing will be written")
     if not (repo / "skills").is_dir() or not (repo / "AGENTS.md").is_file():

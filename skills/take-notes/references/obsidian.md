@@ -105,3 +105,20 @@ The lecturer derives the forward difference from the Taylor expansion and notes 
 9. **Companion slides.** Cite the page: `[[Slides 10.pdf#page=4|Slides, p. 4]]`.
 10. **Language.** Everything the reader sees is in the recording's language: headings, prose, callout titles, captions. Property keys, `type`, and file names stay as defined here.
 11. **Several recordings, one note.** Each time link targets the part it belongs to; separate the parts with `---` and a heading; keep one Summary and one Related section.
+12. **Series.** The note that `series` links to is the course page. If it does not exist yet, create it with a sentence about the course and this block, which lists every note of the series from its properties (Bases, a core plugin). Never rewrite a page that exists.
+
+    ```base
+    filters: 'series == this'
+    views:
+      - type: table
+        name: Episodes
+        order:
+          - episode
+          - file.name
+          - date
+          - duration
+          - speakers
+        sort:
+          - property: episode
+            direction: ASC
+    ```

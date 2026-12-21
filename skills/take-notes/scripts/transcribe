@@ -31,7 +31,8 @@ Options:
       --download-model      Download a missing ggml model for the whisper.cpp backends
       --check               Report the backend and model a run would use, then exit (status 1 if something is missing)
   -h, --help                Show this help and exit
-Prints each written file path on stdout.
+Prints each written file path on stdout. Subtitle cues (srt, vtt) start when the voice starts and end soon after it
+stops, instead of spanning the pause around them; json keeps the recogniser's own times.
 Environment: WHISPER_MODEL, WHISPER_MODEL_DIR (ggml models), WHISPER_NIX_FLAKE (opt-in Nix fallback)
 EOF
 }
@@ -232,6 +233,31 @@ else
   run_fg "$BACKEND_BIN" "${ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi
 
+# Recognisers stretch a cue across the pause around it. Find the pauses (a second or more below -35 dB) once, then
+# start each subtitle cue when the voice starts and end it soon after the voice stops.
+QUIET=""
+if [[ " ${FORMATS[*]} " == *" srt "* || " ${FORMATS[*]} " == *" vtt "* ]] && command -v ffmpeg >/dev/null 2>&1 && command -v awk >/dev/null 2>&1; then
+  QUIET="$(ffmpeg -nostdin -hide_banner -nostats -i "$AUDIO_IN" -af silencedetect=noise=-35dB:d=1 -f null - 2>&1 | LC_ALL=C awk '
+    { for (i = 1; i < NF; i++) { if ($i == "silence_start:") lo[++a] = $(i + 1); if ($i == "silence_end:") hi[++b] = $(i + 1) } }
+    END { for (i = 1; i <= a && i <= b; i++) printf "%s %s ", lo[i], hi[i] }')" || QUIET=""
+fi
+snap_cues() {
+  LC_ALL=C awk -v quiet="$QUIET" '
+    function secs(t,  p, n) { gsub(",", ".", t); n = split(t, p, ":"); return n == 3 ? p[3] + p[2] * 60 + p[1] * 3600 : p[2] + p[1] * 60 }
+    function stamp(v, sep,  ms) { ms = int(v * 1000 + 0.5); return sprintf("%02d:%02d:%02d%s%03d", int(ms / 3600000), int(ms / 60000) % 60, int(ms / 1000) % 60, sep, ms % 1000) }
+    BEGIN { n = split(quiet, q, " ") }
+    $2 == "-->" && $1 ~ /^[0-9:.,]+$/ && $3 ~ /^[0-9:.,]+$/ {
+      s = secs($1); e = secs($3); sep = index($1, ",") ? "," : "."
+      for (i = 1; i < n; i += 2) {
+        lo = q[i] + 0; hi = q[i + 1] + 0
+        if (lo <= s + 0.05 && s + 0.05 < hi && hi < e - 0.5) s = hi - 0.1   # the cue began in silence: wait for the voice
+        if (s < lo && lo < e - 0.5 && e - 0.5 <= hi) e = lo + 0.5           # the cue lingered into silence: let it go
+      }
+      $1 = stamp(s, sep); $3 = stamp(e, sep)
+    }
+    { print }' "$1" > "$TMP_DIR/snapped" && cat "$TMP_DIR/snapped" > "$1"
+}
+
 OUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
 for ext in "${FORMATS[@]}"; do
   out="$OUT_ABS/$BASENAME.$ext"
@@ -239,6 +265,9 @@ for ext in "${FORMATS[@]}"; do
   if [[ "$BACKEND_KIND" == *whispercpp && "$ext" != "json" ]]; then  # whisper.cpp indents every text line by one space
     while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "${line# }"; done < "$out" > "$TMP_DIR/trimmed"
     cat "$TMP_DIR/trimmed" > "$out"
+  fi
+  if [[ -n "$QUIET" && ( "$ext" == "srt" || "$ext" == "vtt" ) ]]; then
+    snap_cues "$out" || printf 'WARNING: could not adjust the cue times in %s\n' "$out" >&2
   fi
   [[ -s "$out" ]] || printf 'WARNING: %s is empty - no speech detected?\n' "$out" >&2
   printf '%s\n' "$out"

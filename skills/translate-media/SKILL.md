@@ -1,12 +1,8 @@
 ---
 name: translate-media
 description: >
-  Translate what is said in a recording into another language: subtitles first
-  (`<name>.<lang>.srt`, timings kept), optionally a voice-over track. Use when the user
-  wants subtitles, captions, or audio of a video or audio recording in a language other
-  than the one spoken, or wants an existing subtitle file translated. Do not use for a
-  transcript or subtitles in the spoken language (use audio-analysis) or for notes about
-  a recording (use take-notes).
+  Subtitles and optional voice-over in another language. Use when a recording or subtitle file needs
+  translating. Do not use for same-language subtitles (use audio-analysis) or notes (use take-notes).
 compatibility: >
   Requires python3 3.9+. A recording without subtitles also needs bash, ffmpeg, and a
   Whisper backend. A voice-over needs ffmpeg and any text-to-speech command that writes a WAV.
@@ -83,7 +79,7 @@ For each passage write `NN.$TO.txt` with the same ids — one worker per passage
 python3 "$SKILL/scripts/subs.py" join "$SRC" --from "$WORK" --lang "$TO" --brief "$WORK/brief.json" --media "$MEDIA"
 ```
 
-Builds the subtitle file on the source timings: long lines become several timed cues, each wrapped to two lines, and `--media` moves cues that start or end in silence onto the speech. It stops if an id is missing or repeated, then lists what to look at: `doubt`, `glossary`, `keep`, `number`, `untranslated`, `fast`.
+Builds the subtitle file on the source timings: long lines become several timed cues, each wrapped to two lines, and `--media` moves cues that start or end in silence onto the speech (subtitles written by `transcribe` already are). It stops if an id is missing or repeated, then lists what to look at: `doubt`, `glossary`, `keep`, `number`, `untranslated`, `fast`.
 
 **Gate:** it exits 0 and every listed line is fixed or deliberately left.
 
@@ -115,5 +111,7 @@ Findings are `MUST-FIX`, `SHOULD-FIX`, or `NIT`; fix and re-join until `APPROVE`
   ```
 
   `script` merges cues into whole sentences; before `speak`, rewrite its text for the ear (numbers, symbols, and abbreviations as words; nothing that only makes sense on screen). `speak` starts each line just after the speaker and lowers the original by 12 dB while the voice talks. Shorten every line it reports as too long. To check the voice, run `speak` without `--media` and transcribe the result back.
+
+  Several speakers: give each a `"voice"` in the brief's `speakers` (one that fits their gender and age), open a script line with `Name:` where that person speaks, and run `speak` with `--tts "piper -m {voice} -f {out}" --voice <default voice> --brief "$WORK/brief.json"`. The name is not spoken; a line without one gets the default.
 
 - **Serbian script** — `python3 "$SKILL/scripts/subs.py" translit "$SRC" --to latin --out "$WORK/latin.srt"` (or `--to cyrillic`).
