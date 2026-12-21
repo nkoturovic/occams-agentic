@@ -82,6 +82,47 @@ def strip_yaml_comment(s: str) -> str:
     return s.rstrip()
 
 
+def unquote_yaml(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return re.sub(r'\\(["\\])', r"\1", s[1:-1]) if s[0] == '"' else s[1:-1].replace("''", "'")
+    return s
+
+
+def split_yaml_inline_list(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    quote, i, n = "", 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch); buf.append(inner[i + 1]); i += 2; continue
+            if ch == '"':
+                quote = ""
+            buf.append(ch)
+        elif quote == "'":
+            if ch == "'" and i + 1 < n and inner[i + 1] == "'":
+                buf.append("''"); i += 2; continue
+            if ch == "'":
+                quote = ""
+            buf.append(ch)
+        else:
+            if ch in ('"', "'") and not "".join(buf).strip():
+                quote = ch
+                buf.append(ch)
+            elif ch == ",":
+                if item := unquote_yaml("".join(buf)):
+                    items.append(item)
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    if tail := unquote_yaml("".join(buf)):
+        items.append(tail)
+    return items
+
+
 def parse_frontmatter(text: str) -> dict[str, Any]:
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     open_m = re.match(r"^---[ \t]*\n", norm)
@@ -99,7 +140,7 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
             continue
         if list_key is not None and re.match(r"^\s*-\s+", line):
             if isinstance(data[list_key], list):
-                item = strip_yaml_comment(re.sub(r"^\s*-\s+", "", line).strip()).strip("\"'")
+                item = unquote_yaml(strip_yaml_comment(re.sub(r"^\s*-\s+", "", line).strip()))
                 data[list_key].append(item)
             continue
         if line[:1] in (" ", "\t"):
@@ -114,9 +155,9 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
             data[k], list_key = [], k
         elif v.startswith("[") and v.endswith("]"):
             inner = v[1:-1].strip()
-            data[k] = [x.strip().strip("\"'") for x in inner.split(",") if x.strip()] if inner else []
+            data[k] = split_yaml_inline_list(inner) if inner else []
         else:
-            data[k] = v.strip("\"'")
+            data[k] = unquote_yaml(v)
     return data
 
 

@@ -1,6 +1,6 @@
 ---
 name: translate-media
-description: >
+description: >-
   Subtitles and optional voice-over in another language. Use when a recording or subtitle file needs
   translating. Do not use for same-language subtitles (use audio-analysis) or notes (use take-notes).
 compatibility: >

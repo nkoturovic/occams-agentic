@@ -35,6 +35,13 @@ LINKED = {*IMAGE_MIME, *VIDEO_MIME, ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".f
 WIKI_RE = re.compile(r"(!?)\[\[([^\]\[|#\n]*)(?:#([^\]\[|\n]*))?(?:\|([^\]\[\n]*))?\]\]")  # [[target#fragment|label]], ! when embedded
 MDLINK_RE = re.compile(r"\[[^\]\n]*\]\(<?([^)>\s]+)>?(?:\s+\"[^\"\n]*\")?\)")
 SHOWN = r"(?<![\d:])(?:\d+:)?[0-5]\d:[0-5]\d(?![\d:])"  # a time as a note shows it: MM:SS, or H:MM:SS past the hour
+ISO639_2 = {
+    "ar": "ara", "bg": "bul", "bs": "bos", "cs": "ces", "da": "dan", "de": "deu", "el": "ell", "en": "eng",
+    "es": "spa", "fi": "fin", "fr": "fra", "he": "heb", "hi": "hin", "hr": "hrv", "hu": "hun", "id": "ind",
+    "it": "ita", "ja": "jpn", "ko": "kor", "mk": "mkd", "nl": "nld", "no": "nor", "pl": "pol", "pt": "por",
+    "ro": "ron", "ru": "rus", "sk": "slk", "sl": "slv", "sq": "sqi", "sr": "srp", "sv": "swe", "tr": "tur",
+    "uk": "ukr", "vi": "vie", "zh": "zho",
+}
 
 
 # -- shared helpers --------------------------------------------------------
@@ -116,24 +123,77 @@ def grab(video: Path, t: float, dest: Path, height: int) -> bool:
     return res.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
 
 
+def aliases(path: Path, inputs: list[Path]) -> bool:
+    """True when `path` refers to the same file as any input (via realpath or samefile/hardlink)."""
+    p_real, p_exists = os.path.realpath(str(path)), path.exists()
+    for inp in inputs:
+        if p_real == os.path.realpath(str(inp)):
+            return True
+        if p_exists and inp.exists():
+            try:
+                if os.path.samefile(path, inp):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def temp_sibling(out: Path) -> Path:
+    """Create a unique temp file beside `out` keeping `out.suffix` so ffmpeg picks the right muxer."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw = tempfile.mkstemp(prefix=f".{out.stem[:40]}.tmp.{os.getpid()}.", suffix=out.suffix, dir=str(out.parent))
+    os.close(fd)
+    u = os.umask(0o022)
+    os.umask(u)
+    os.chmod(raw, 0o666 & ~u)
+    return Path(raw)
+
+
+def audio_stream_count(media: Path) -> int:
+    """Count audio streams in `media` via ffprobe (fallback 1 when ffprobe is unavailable or cannot inspect it)."""
+    if shutil.which("ffprobe"):
+        res = run("ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(media))
+        if res.returncode == 0:
+            try:
+                streams = (json.loads(res.stdout) or {}).get("streams")
+                if isinstance(streams, list):
+                    return sum(1 for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio")
+            except (ValueError, TypeError, AttributeError):
+                pass
+    return 1
+
+
+def mux_lang(lang: str, ext: str) -> str:
+    """Format track language: map 2-letter ISO-639-1 to 3-letter ISO-639-2 for MP4/M4V/MOV containers."""
+    if not lang or ext not in (".mp4", ".m4v", ".mov"):
+        return lang
+    base = lang.split("-", 1)[0].lower()
+    if base in ISO639_2:
+        return ISO639_2[base]
+    return base if len(base) == 3 and base.isalpha() else lang
+
+
 def shrink(src: Path, dest: Path, max_mb: float, window: tuple[str, ...] = ()) -> str:
     """Re-encode src (or a -ss/-to window of it) until it fits max_mb; return "" on success, else the reason."""
     enc = run("ffmpeg", "-hide_banner", "-encoders").stdout
     codec = (["-c:v", "libx264", "-crf", "28", "-preset", "veryfast"] if "libx264" in enc
              else ["-c:v", "libopenh264", "-allow_skip_frames", "1"] if "libopenh264" in enc else ["-c:v", "mpeg4", "-q:v", "6"])
-    reason = ""
-    for height, fps in SHRINK_LADDER:
-        dest.unlink(missing_ok=True)
-        res = run("ffmpeg", "-y", "-v", "error", *window, "-i", str(src), "-vf", f"fps={fps},scale=-2:'min({height},trunc(ih/2)*2)'",
-                  *codec, "-c:a", "aac", "-ac", "1", "-b:a", "48k", str(dest))
-        if res.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
-            reason = (res.stderr or res.stdout or f"ffmpeg exit status {res.returncode}").strip()[-300:]
-        elif dest.stat().st_size <= max_mb * 1048576:
-            return ""
-        else:
-            reason = f"still {dest.stat().st_size / 1048576:.2f} MB at {height}p, {fps:g} fps"
-    dest.unlink(missing_ok=True)
-    return reason
+    reason, tmp_out = "", temp_sibling(dest)
+    try:
+        for height, fps in SHRINK_LADDER:
+            tmp_out.unlink(missing_ok=True)
+            res = run("ffmpeg", "-y", "-v", "error", *window, "-i", str(src), "-vf", f"fps={fps},scale=-2:'min({height},trunc(ih/2)*2)'",
+                      *codec, "-c:a", "aac", "-ac", "1", "-b:a", "48k", str(tmp_out))
+            if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+                reason = (res.stderr or res.stdout or f"ffmpeg exit status {res.returncode}").strip()[-300:]
+            elif tmp_out.stat().st_size <= max_mb * 1048576:
+                os.replace(tmp_out, dest)
+                return ""
+            else:
+                reason = f"still {tmp_out.stat().st_size / 1048576:.2f} MB at {height}p, {fps:g} fps"
+        return reason
+    finally:
+        tmp_out.unlink(missing_ok=True)
 
 
 # -- probe -----------------------------------------------------------------
@@ -273,14 +333,22 @@ def cmd_clip(a: argparse.Namespace) -> int:
     if a.max_mb <= 0: die("--max-mb must be > 0")
     if a.end <= a.start: die("--end must be after --start")
     need("ffmpeg")
-    video, out = existing(a.video, "video"), Path(a.out).resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    window, how = ("-ss", f"{a.start:.3f}", "-to", f"{a.end:.3f}"), "stream copy"
-    res = run("ffmpeg", "-y", "-v", "error", *window, "-i", str(video), "-c", "copy", "-avoid_negative_ts", "make_zero", str(out))
-    if res.returncode != 0 or not out.is_file() or not 0 < out.stat().st_size <= a.max_mb * 1048576:
-        how = "re-encoded"
-        if reason := shrink(video, out, a.max_mb, window):
-            die(f"cannot fit {clock(a.start)}-{clock(a.end)} into {a.max_mb:g} MB: {reason}")
+    video, out = existing(a.video, "video").resolve(), Path(a.out).resolve()
+    if aliases(out, [video]):
+        die("--out must differ from the input video")
+    if out.is_dir():
+        die(f"--out is a directory: {out}")
+    tmp_out = temp_sibling(out)
+    try:
+        window, how = ("-ss", f"{a.start:.3f}", "-to", f"{a.end:.3f}"), "stream copy"
+        res = run("ffmpeg", "-y", "-v", "error", *window, "-i", str(video), "-c", "copy", "-avoid_negative_ts", "make_zero", str(tmp_out))
+        if res.returncode != 0 or not tmp_out.is_file() or not 0 < tmp_out.stat().st_size <= a.max_mb * 1048576:
+            how = "re-encoded"
+            if reason := shrink(video, tmp_out, a.max_mb, window):
+                die(f"cannot fit {clock(a.start)}-{clock(a.end)} into {a.max_mb:g} MB: {reason}")
+        os.replace(tmp_out, out)
+    finally:
+        tmp_out.unlink(missing_ok=True)
     print(out)
     print(f"{clock(a.start)}-{clock(a.end)}, {out.stat().st_size / 1048576:.2f} MB, {how}", file=sys.stderr)
     return 0
@@ -305,16 +373,19 @@ def read_cues(path: Path) -> list[tuple[float, float, str]]:
         raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except (OSError, ValueError) as e:
         die(f"cannot read transcript {path}: {e}")
-    last = ""
+    last, prev_start, prev_end = "", -1.0, -1.0
     for m in CUE_RE.finditer(raw):
-        fresh = []
-        for line in m.group(3).splitlines():
-            line = " ".join(TAG_RE.sub("", line).split())
-            if line and line != last:
-                fresh.append(line)
-                last = line
+        start, end = seconds(m.group(1)), seconds(m.group(2))
+        rolling = prev_start <= start <= prev_end + 0.05
+        lines = [ln for raw_ln in m.group(3).splitlines() if (ln := " ".join(TAG_RE.sub("", raw_ln).split()))]
+        if not lines:
+            continue
+        fresh = [ln for ln in lines if ln != last] if rolling else lines
         if fresh:
-            cues.append((seconds(m.group(1)), seconds(m.group(2)), " ".join(fresh)))
+            cues.append((start, end, " ".join(fresh)))
+            last, prev_start, prev_end = fresh[-1], start, end
+        else:
+            prev_end = max(prev_end, end)
     return sorted(cues)
 
 
@@ -444,23 +515,33 @@ def cmd_mux(a: argparse.Namespace) -> int:
         die("mux needs --subtitles, --audio, --chapters, or a combination")
     need("ffmpeg")
     video, out = existing(a.video, "video").resolve(), Path(a.out).resolve()
-    sub_codec = {".mkv": "srt", ".mp4": "mov_text", ".m4v": "mov_text", ".mov": "mov_text"}.get(out.suffix.lower())
-    if not sub_codec or out == video:
+    out_ext = out.suffix.lower()
+    sub_codec = {".mkv": "srt", ".mp4": "mov_text", ".m4v": "mov_text", ".mov": "mov_text"}.get(out_ext)
+    if not sub_codec:
         die("--out must be a new .mkv, .mp4, .m4v, or .mov file")
     subs, dubs = tracks(a.subtitles, "subtitles file"), tracks(a.audio, "audio file")
+    chapters_path = existing(a.chapters, "chapters file").resolve() if a.chapters else None
+    all_inputs = [video, *(p for _, p in subs), *(p for _, p in dubs), *([chapters_path] if chapters_path else [])]
+    if aliases(out, all_inputs):
+        die("--out must be a new .mkv, .mp4, .m4v, or .mov file (distinct from all input files)")
+    if out.is_dir():
+        die(f"--out is a directory: {out}")
+    orig_audio = audio_stream_count(video) if dubs else 0
     inputs, opts, chapters = ["-i", str(video)], ["-map", "0:v?", "-map", "0:a?"], 0
-    for n, (lang, path) in enumerate(dubs, 1):  # extra audio follows the original, which stays the default track
+    for i, (lang, path) in enumerate(dubs):  # extra audio follows any original audio streams
+        in_idx, out_a, tag = i + 1, orig_audio + i, mux_lang(lang, out_ext)
         inputs += ["-i", str(path)]
-        opts += ["-map", f"{n}:a:0", f"-disposition:a:{n}", "0"] + ([f"-metadata:s:a:{n}", f"language={lang}"] if lang else [])
+        opts += ["-map", f"{in_idx}:a:0"] + ([f"-disposition:a:{out_a}", "0"] if out_a > 0 else []) + ([f"-metadata:s:a:{out_a}", f"language={tag}"] if tag else [])
     opts += ["-c", "copy"]
     for n, (lang, path) in enumerate(subs):
+        tag = mux_lang(lang, out_ext)
         inputs += ["-i", str(path)]
-        opts += ["-map", f"{len(dubs) + n + 1}:0"] + ([f"-metadata:s:s:{n}", f"language={lang}"] if lang else [])
+        opts += ["-map", f"{len(dubs) + n + 1}:0"] + ([f"-metadata:s:s:{n}", f"language={tag}"] if tag else [])
     if subs:
         opts += ["-c:s", sub_codec, "-disposition:s:0", "default"]
     with tempfile.TemporaryDirectory(prefix="media-mux-") as tmp:
-        if a.chapters:
-            doc = load_json(existing(a.chapters, "chapters file"), "chapters file")
+        if chapters_path:
+            doc = load_json(chapters_path, "chapters file")
             try:
                 marks = [(round(float(sec["start"]) * 1000), round(float(sec["end"]) * 1000), re.sub(r"([=;#\\\n])", r"\\\1", str(sec["title"])))
                          for sec in doc["sections"]]
@@ -472,12 +553,15 @@ def cmd_mux(a: argparse.Namespace) -> int:
             opts += ["-map_chapters", str(inputs.count("-i"))]
             inputs += ["-f", "ffmetadata", "-i", str(meta)]
             chapters = len(marks)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        res = run("ffmpeg", "-y", "-v", "error", *inputs, *opts, str(out))
-    if res.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
-        out.unlink(missing_ok=True)
-        hint = "" if out.suffix.lower() == ".mkv" else " (an .mkv output holds any codec)"
-        die(f"ffmpeg could not write {out.name}{hint}: {res.stderr.strip()[-300:]}")
+        tmp_out = temp_sibling(out)
+        try:
+            res = run("ffmpeg", "-y", "-v", "error", *inputs, *opts, str(tmp_out))
+            if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+                hint = "" if out_ext == ".mkv" else " (an .mkv output holds any codec)"
+                die(f"ffmpeg could not write {out.name}{hint}: {res.stderr.strip()[-300:]}")
+            os.replace(tmp_out, out)
+        finally:
+            tmp_out.unlink(missing_ok=True)
     print(out)
     print(f"subtitle tracks: {len(subs)}, extra audio tracks: {len(dubs)}, chapters: {chapters}, streams copied without re-encoding", file=sys.stderr)
     return 0

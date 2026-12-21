@@ -81,16 +81,19 @@ def read_cues(path: Path) -> list[tuple[float, float, str]]:
         raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except (OSError, ValueError) as e:
         die(f"cannot read {path}: {e}")
-    cues, last = [], ""
+    cues, last, prev_start, prev_end = [], "", -1.0, -1.0
     for m in CUE_RE.finditer(raw):
-        fresh = []
-        for line in m.group(3).splitlines():
-            line = " ".join(TAG_RE.sub("", line).split())
-            if line and line != last:
-                fresh.append(line)
-                last = line
+        start, end = seconds(m.group(1)), seconds(m.group(2))
+        rolling = prev_start <= start <= prev_end + 0.05
+        lines = [ln for raw_ln in m.group(3).splitlines() if (ln := " ".join(TAG_RE.sub("", raw_ln).split()))]
+        if not lines:
+            continue
+        fresh = [ln for ln in lines if ln != last] if rolling else lines
         if fresh:
-            cues.append((seconds(m.group(1)), seconds(m.group(2)), " ".join(fresh)))
+            cues.append((start, end, " ".join(fresh)))
+            last, prev_start, prev_end = fresh[-1], start, end
+        else:
+            prev_end = max(prev_end, end)
     if not cues:
         die(f"no subtitle cues found in {path}")
     return sorted(cues)

@@ -1,6 +1,6 @@
 ---
 name: video-analysis
-description: >
+description: >-
   Answer from what a video shows, with timestamps. Use when asked what a video or screen recording shows
   or to read text on screen. Do not use for speech (use audio-analysis) or notes (use take-notes).
 compatibility: >

@@ -172,6 +172,8 @@ BASENAME="$(basename "$INPUT")"; BASENAME="${BASENAME%.*}"
 [[ -n "$BASENAME" ]] || BASENAME="$(basename "$INPUT")"
 mkdir -p "$OUTPUT_DIR"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/transcribe.XXXXXX")"
+STAGE_DIR="$TMP_DIR/out"
+mkdir -p "$STAGE_DIR"
 
 AUDIO_IN="$INPUT"
 if [[ "$DENOISE" == "true" ]] || ! is_16k_mono_wav "$INPUT"; then
@@ -184,7 +186,7 @@ fi
 
 if [[ "$BACKEND_KIND" == *whispercpp ]]; then
   [[ "$(uname -s)" == "Linux" && -z "${VK_ICD_FILENAMES:-}" ]] && detect_vulkan_icd
-  ARGS=(-m "$MODEL_PATH" -f "$AUDIO_IN" -l "$LANGUAGE" -of "$OUTPUT_DIR/$BASENAME" --print-progress)
+  ARGS=(-m "$MODEL_PATH" -f "$AUDIO_IN" -l "$LANGUAGE" -of "$STAGE_DIR/$BASENAME" --print-progress)
   case "$FORMAT" in txt) ARGS+=(-otxt) ;; srt) ARGS+=(-osrt) ;; vtt) ARGS+=(-ovtt) ;; json) ARGS+=(-oj) ;; all) ARGS+=(-otxt -osrt -ovtt -oj) ;; esac
   [[ -n "$THREADS" ]] && ARGS+=(-t "$THREADS")
   [[ -n "$PROMPT" ]] && ARGS+=(--prompt "$PROMPT")
@@ -224,9 +226,9 @@ if "vtt" in fmts:
     (out / f"{base}.vtt").write_text("WEBVTT\n\n" + body if body else "WEBVTT\n", encoding="utf-8")
 if "json" in fmts: (out / f"{base}.json").write_text(json.dumps({"language": getattr(info, "language", lang), "segments": segs}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY
-  run_fg python3 -B -c "$FW_PY" "$AUDIO_IN" "$MODEL" "$LANGUAGE" "$FORMAT" "$OUTPUT_DIR" "$BASENAME" "$THREADS" "$PROMPT"
+  run_fg python3 -B -c "$FW_PY" "$AUDIO_IN" "$MODEL" "$LANGUAGE" "$FORMAT" "$STAGE_DIR" "$BASENAME" "$THREADS" "$PROMPT"
 else
-  ARGS=("$AUDIO_IN" --model "$MODEL" --output_dir "$OUTPUT_DIR" --output_format "$FORMAT")
+  ARGS=("$AUDIO_IN" --model "$MODEL" --output_dir "$STAGE_DIR" --output_format "$FORMAT")
   [[ "$LANGUAGE" != "auto" ]] && ARGS+=(--language "$LANGUAGE")
   [[ -n "$THREADS" ]] && ARGS+=(--threads "$THREADS")
   [[ -n "$PROMPT" ]] && ARGS+=(--initial_prompt "$PROMPT")
@@ -260,15 +262,19 @@ snap_cues() {
 
 OUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
 for ext in "${FORMATS[@]}"; do
+  [[ -f "$STAGE_DIR/$BASENAME.$ext" ]] || die "$BACKEND_BIN wrote no $ext output (expected $OUT_ABS/$BASENAME.$ext)"
+done
+for ext in "${FORMATS[@]}"; do
+  staged="$STAGE_DIR/$BASENAME.$ext"
   out="$OUT_ABS/$BASENAME.$ext"
-  [[ -f "$out" ]] || die "$BACKEND_BIN wrote no $ext output (expected $out)"
   if [[ "$BACKEND_KIND" == *whispercpp && "$ext" != "json" ]]; then  # whisper.cpp indents every text line by one space
-    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "${line# }"; done < "$out" > "$TMP_DIR/trimmed"
-    cat "$TMP_DIR/trimmed" > "$out"
+    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "${line# }"; done < "$staged" > "$TMP_DIR/trimmed"
+    cat "$TMP_DIR/trimmed" > "$staged"
   fi
   if [[ -n "$QUIET" && ( "$ext" == "srt" || "$ext" == "vtt" ) ]]; then
-    snap_cues "$out" || printf 'WARNING: could not adjust the cue times in %s\n' "$out" >&2
+    snap_cues "$staged" || printf 'WARNING: could not adjust the cue times in %s\n' "$out" >&2
   fi
-  [[ -s "$out" ]] || printf 'WARNING: %s is empty - no speech detected?\n' "$out" >&2
+  [[ -s "$staged" ]] || printf 'WARNING: %s is empty - no speech detected?\n' "$out" >&2
+  mv -f "$staged" "$out"
   printf '%s\n' "$out"
 done

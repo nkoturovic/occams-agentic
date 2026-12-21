@@ -155,9 +155,11 @@ def wired(repo: Path, ah: Path, managed: dict[str, str]) -> list[tuple[str, Path
     """What install put into harness directories, for --uninstall to take back: a symlink that resolves to a managed
     file or skill inside AGENTS_HOME, or a copy-mode file still identical to the managed one. Anything else is the user's."""
     home, out = os.environ.get("HOME", ""), []
+    if not home or str(ah) != os.path.realpath(str(Path(os.path.expanduser(home)) / ".agents")):
+        return out
     prompts = sorted(rel for rel in managed if re.fullmatch(r"prompts/[^/]+\.md", rel))
     skills = sorted({rel.split("/")[1] for rel in managed if re.fullmatch(r"skills/[^/]+/SKILL\.md", rel)})
-    for h in (load_harnesses(repo / "harnesses.json", ah / "harnesses.json") if home else {}).values():
+    for h in load_harnesses(repo / "harnesses.json", ah / "harnesses.json").values():
         root = real_dir(Path(os.path.expanduser(home)), h["dir"])
         if not root: continue
         pairs = [(root / h["instructions"], "AGENTS.md")] if "instructions" in h else []
@@ -187,7 +189,14 @@ def run_uninstall(repo: Path, ah: Path, mdir: Path, mfile: Path, args: argparse.
     if problems:
         for pr in problems: print(f"refusing: {pr}", file=sys.stderr)
         die("uninstall aborted — nothing was deleted")
-    links = [] if args.no_harness else wired(repo, ah, managed)
+    home_env = os.environ.get("HOME", "")
+    links: list[tuple[str, Path]] = []
+    if not args.no_harness and home_env:
+        default_ah = Path(os.path.expanduser(home_env)) / ".agents"
+        if str(ah) != os.path.realpath(str(default_ah)):
+            print(f"  skipping harness unwiring (custom AGENTS_HOME != {default_ah})")
+        else:
+            links = wired(repo, ah, managed)
     if dry_run:
         print("Mode: dry-run uninstall — plan only; nothing will be deleted")
         for kind, rel, _ in plan: print(f"REMOVE: {kind} {rel}")
@@ -225,7 +234,7 @@ class Bootstrap:
         self.c = dict(installs=0, updates=0, skips=0, prunes=0, backups=0, warnings=0)
         self.backup_stamp, self.old_installed = "", ""
         self.old_managed, self.new_managed, self.src_path = {}, {}, {}
-        self.shipped_skills, self.warned, self.temps = [], set(), set()
+        self.shipped_skills, self.warned, self.temps, self.backup_used = [], set(), set(), set()
 
     def warn(self, msg: str, once: str | None = None) -> None:
         if once and once in self.warned: return
@@ -248,20 +257,61 @@ class Bootstrap:
             tmp.unlink(missing_ok=True); self.temps.discard(tmp); raise
 
     def backup(self, rel: str, src: Path | None = None) -> None:
+        parts = rel.split("/")
+        if not rel or rel.startswith("/") or any(p in ("", ".", "..") for p in parts):
+            die(f"refusing unsafe backup key: {rel!r}")
         if not self.backup_stamp:
             base = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             cand, n = base, 2
-            while (self.bdir / cand).exists() or (self.bdir / cand).is_symlink():
+            if not self.args.dry_run:
+                self.bdir.mkdir(parents=True, exist_ok=True)
+                if lstat_mode(self.bdir)[0] != "dir":
+                    die(f"backups path is not a real directory: {self.bdir}")
+                os.chmod(self.bdir, 0o700)
+            while True:
+                if lstat_mode(self.bdir / cand)[0] == "missing":
+                    if self.args.dry_run:
+                        break
+                    try:
+                        os.mkdir(self.bdir / cand, 0o700)
+                        os.chmod(self.bdir / cand, 0o700)
+                        break
+                    except FileExistsError:
+                        pass
                 cand, n = f"{base}-{n}", n + 1
             self.backup_stamp = cand
-            if not self.args.dry_run:
-                (self.bdir / cand).mkdir(parents=True, exist_ok=True)
-                os.chmod(self.bdir, 0o700); os.chmod(self.bdir / cand, 0o700)
-        orig, bpath = src or (self.ah / rel), self.bdir / self.backup_stamp / rel
+        stamp_dir = self.bdir / self.backup_stamp
+        if not self.args.dry_run and lstat_mode(stamp_dir)[0] != "dir":
+            die(f"backup generation is not a real directory: {stamp_dir}")
+        cur = stamp_dir
+        for part in parts[:-1]:
+            cur = cur / part
+            ck = lstat_mode(cur)[0]
+            if ck == "missing":
+                if not self.args.dry_run:
+                    os.mkdir(cur, 0o700)
+            elif ck != "dir":
+                die(f"refusing to back up through symlink or non-directory: {cur}")
+        out_rel, bpath, n = rel, cur / parts[-1], 2
+        while lstat_mode(bpath)[0] != "missing" or out_rel in self.backup_used:
+            out_rel, bpath, n = f"{rel}.{n}", cur / f"{parts[-1]}.{n}", n + 1
+        if not is_within(os.path.realpath(str(bpath)), os.path.realpath(str(self.bdir))):
+            die(f"refusing backup outside backups directory: {bpath}")
+        orig = src or (self.ah / rel)
         if not self.args.dry_run:
-            bpath.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(os.readlink(orig), bpath) if orig.is_symlink() else shutil.copy2(orig, bpath, follow_symlinks=False)
-        print(f"BACKUP: {rel} -> .occams-agentic/backups/{self.backup_stamp}/{rel}")
+            if orig.is_symlink():
+                os.symlink(os.readlink(orig), bpath)
+            else:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(bpath, flags, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as out_fh, orig.open("rb") as in_fh:
+                        shutil.copyfileobj(in_fh, out_fh)
+                except Exception:
+                    bpath.unlink(missing_ok=True); raise
+                shutil.copystat(orig, bpath, follow_symlinks=False)
+        self.backup_used.add(out_rel)
+        print(f"BACKUP: {rel} -> .occams-agentic/backups/{self.backup_stamp}/{out_rel}")
         self.c["backups"] += 1
 
     def cleanup_litter(self) -> None:
@@ -438,7 +488,7 @@ class Bootstrap:
             if kind != "dir": self.warn(f"{label}: {root} is not a real directory — skipped"); continue
             copy = bool(h.get("copy"))  # e.g. Octet opens its files with O_NOFOLLOW: regular files, never symlinks
             if "instructions" in h and "AGENTS.md" in self.new_managed:
-                dest, shash, bkey = root / h["instructions"], self.new_managed["AGENTS.md"], f"{name}-{h['instructions']}"
+                dest, shash, bkey = root / h["instructions"], self.new_managed["AGENTS.md"], f"{name}/instructions/{h['instructions']}"
                 if copy: wire_copy(label, dest, self.repo / "AGENTS.md", bkey, shash, self.old_managed.get("AGENTS.md"))
                 else: wire_symlink(label, dest, self.ah / "AGENTS.md", bkey, shash)
             for sub, items in (("prompts", prompts), ("skills", skills)):
@@ -453,7 +503,7 @@ class Bootstrap:
                     self.warn(f"{label} {sub}: {tdir} is not a real directory — skipped"); continue
                 if sub == "prompts":
                     for rel in items:
-                        fname, shash, bkey = Path(rel).name, self.new_managed[rel], f"{name}-{h[sub]}-{Path(rel).name}"
+                        fname, shash, bkey = Path(rel).name, self.new_managed[rel], f"{name}/{sub}/{Path(rel).name}"
                         if copy: wire_copy(f"{label} prompt", tdir / fname, self.src_path[rel], bkey, shash, self.old_managed.get(rel))
                         else: wire_symlink(f"{label} prompt", tdir / fname, self.ah / rel, bkey, shash)
                 else:
@@ -472,14 +522,55 @@ class Bootstrap:
     def bootstrap_wiki(self) -> None:
         if self.args.no_wiki: return
         wdir, tpl = self.ah / "wiki", self.repo / "wiki-template"
-        if (wdir / "index.md").is_file(): print("  wiki already exists — preserved (user data; not managed)"); return
+        wk = lstat_mode(wdir)[0]
+        if wk not in ("missing", "dir"):
+            self.warn(f"wiki: {wdir} is not a real directory — skipped"); return
+        if wk == "dir" and (wdir / "index.md").is_file():
+            print("  wiki already exists — preserved (user data; not managed)"); return
         if not tpl.is_dir(): return
         if self.args.dry_run: print("INSTALL: wiki/ (template, install-once)"); return
-        shutil.copytree(tpl, wdir, dirs_exist_ok=True, symlinks=True)
-        rr = wdir / "raw" / "repos"; rr.parent.mkdir(parents=True, exist_ok=True)
-        if rr.is_symlink(): rr.unlink()
-        if not rr.exists(): rr.symlink_to("../../repos", target_is_directory=True)
-        if not (wdir / ".git").exists() and shutil.which("git"):
+        if wk == "missing":
+            os.mkdir(wdir)
+        for dp_s, dnames, fnames in os.walk(tpl, followlinks=False):
+            dp = Path(dp_s)
+            rel_dir = dp.relative_to(tpl)
+            dst_dir = wdir if rel_dir == Path(".") else wdir / rel_dir
+            keep_dirs = []
+            for d in sorted(dnames):
+                s_entry, d_entry = dp / d, dst_dir / d
+                rel_s = (rel_dir / d).as_posix() if rel_dir != Path(".") else d
+                if s_entry.is_symlink():
+                    if not os.path.lexists(d_entry):
+                        os.symlink(os.readlink(s_entry), d_entry)
+                    continue
+                dk = lstat_mode(d_entry)[0]
+                if dk == "missing":
+                    os.mkdir(d_entry)
+                    keep_dirs.append(d)
+                elif dk == "dir":
+                    keep_dirs.append(d)
+                else:
+                    self.warn(f"wiki/{rel_s}: exists and is not a real directory — skipped", f"wiki:{rel_s}")
+            dnames[:] = keep_dirs
+            for fn in sorted(fnames):
+                s_entry, d_entry = dp / fn, dst_dir / fn
+                if os.path.lexists(d_entry):
+                    continue
+                if s_entry.is_symlink():
+                    os.symlink(os.readlink(s_entry), d_entry)
+                elif s_entry.is_file():
+                    shutil.copy2(s_entry, d_entry, follow_symlinks=False)
+        raw_dir = wdir / "raw"
+        rk = lstat_mode(raw_dir)[0]
+        if rk == "missing":
+            os.mkdir(raw_dir); rk = "dir"
+        if rk == "dir":
+            rr = raw_dir / "repos"
+            if not os.path.lexists(rr):
+                rr.symlink_to("../../repos", target_is_directory=True)
+        else:
+            self.warn("wiki/raw: exists and is not a real directory — skipped", "wiki:raw")
+        if not os.path.lexists(wdir / ".git") and shutil.which("git"):
             subprocess.run(["git", "-C", str(wdir), "init", "--quiet"], check=False); print("  wiki initialized as git repo")
         print("  wiki template installed (install-once; excluded from managed manifest)")
 
@@ -515,7 +606,7 @@ class Bootstrap:
             dirs = ["", "skills", "scripts", "conventions", "prompts", "repos", "scratch", ".occams-agentic"] + ([] if self.args.no_wiki else ["wiki"])
             for rel in dirs:
                 d = self.ah / rel if rel else self.ah
-                if not d.is_dir():
+                if lstat_mode(d)[0] == "missing":
                     if self.args.dry_run: print(f"INSTALL: {rel + '/' if rel else d} (directory)")
                     else:
                         try: d.mkdir(parents=True, exist_ok=True); print(f"  created dir: {rel or '.'}")

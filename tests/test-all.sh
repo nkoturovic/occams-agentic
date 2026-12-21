@@ -11,7 +11,7 @@ for f in "$REPO_ROOT"/skills/*/scripts/transcribe; do bash -n "$f"; done
 exec python3 -B - "$REPO_ROOT" <<'PY'
 from __future__ import annotations
 
-import hashlib, http.server, importlib.util, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, textwrap, threading, time
+import contextlib, hashlib, http.server, importlib.util, io, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, textwrap, threading, time
 from pathlib import Path
 
 REPO = Path(sys.argv[1]).resolve()
@@ -372,7 +372,7 @@ def test_bootstrap() -> None:
     assert "replacing symlink with regular-file copy" in out
     assert octet_md.is_file() and not octet_md.is_symlink() and octet_md.read_text() == (src / "AGENTS.md").read_text()
     assert sentinel.read_text() == "DO NOT TOUCH\n"
-    baks = list((ah / ".occams-agentic/backups").rglob("harness/octet-AGENTS.md"))
+    baks = list((ah / ".occams-agentic/backups").rglob("harness/octet/instructions/AGENTS.md"))
     assert baks and baks[0].is_symlink() and os.readlink(baks[0]) == str(sentinel)
     # Octet unmodified upgrade (matches previous manifest AGENTS.md hash) updates automatically without --force!
     (src / "AGENTS.md").write_text("fixture AGENTS.md v2\n")
@@ -386,14 +386,104 @@ def test_bootstrap() -> None:
     assert octet_md.read_text() == "custom octet\n" and not (home / ".gemini/GEMINI.md").is_symlink()
     bs(src, home, ah, "--force")
     assert octet_md.read_text() == "fixture AGENTS.md v2\n" and (home / ".gemini/GEMINI.md").is_symlink()
-    assert any("custom gemini" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/gemini-GEMINI.md"))
-    assert any("custom octet" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/octet-AGENTS.md"))
+    assert any("custom gemini" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/gemini/instructions/GEMINI.md"))
+    assert any("custom octet" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/octet/instructions/AGENTS.md"))
     # Octet FIFO & symlinked ~/.octet dir guarded safely (no hang, no follow)
     octet_md.unlink(); os.mkfifo(octet_md)
     assert "special file — skipped" in bs(src, home, ah) and stat.S_ISFIFO(os.lstat(octet_md).st_mode)
     shutil.rmtree(home / ".octet"); ext_o = case / "ext-octet"; ext_o.mkdir(); os.symlink(ext_o, home / ".octet")
     assert "not a real directory — skipped" in bs(src, home, ah) and not (ext_o / "AGENTS.md").exists()
     ok("bootstrap multi-harness wiring: Gemini/Codex/Copilot/Pi, Octet O_NOFOLLOW/symlink/FIFO/dir guards, opt-in --claude, --force, --no-wiki/--no-harness")
+
+    # 13. Custom AGENTS_HOME --uninstall NEVER touches default $HOME harnesses (copy-mode ~/.octet/ or symlinks)
+    c_cu, s_cu, h_cu, ah_def = new_case("custom-uninstall")
+    (h_cu / ".octet").mkdir(); (h_cu / ".gemini").mkdir()
+    bs(s_cu, h_cu, ah_def, "--no-wiki")
+    assert (h_cu / ".octet/AGENTS.md").is_file() and (h_cu / ".gemini/GEMINI.md").is_symlink()
+    ah_cust = c_cu / "custom-agents"
+    bs(s_cu, h_cu, ah_cust, "--no-wiki")
+    plan_cu = bs(s_cu, h_cu, ah_cust, "--uninstall", "--dry-run")
+    assert "skipping harness unwiring" in plan_cu and ".octet" not in plan_cu and ".gemini" not in plan_cu
+    out_cu = bs(s_cu, h_cu, ah_cust, "--uninstall")
+    assert "skipping harness unwiring" in out_cu and not (ah_cust / "AGENTS.md").exists()
+    assert (h_cu / ".octet/AGENTS.md").is_file() and (h_cu / ".octet/AGENTS.md").read_text() == (s_cu / "AGENTS.md").read_text()
+    assert (h_cu / ".gemini/GEMINI.md").is_symlink() and os.path.realpath(h_cu / ".gemini/GEMINI.md") == str(ah_def / "AGENTS.md")
+    ok("bootstrap custom AGENTS_HOME --uninstall: skips default harness unwiring, preserves default ~/.octet/ and ~/.gemini/")
+
+    # 14. Backup collision-free harness keys (x + y-Z vs x-y + Z) + backup() symlink & existing-path defenses
+    c_bc, s_bc, h_bc, ah_bc = new_case("backup-collision")
+    (h_bc / ".x").mkdir(); (h_bc / ".xy").mkdir(); ah_bc.mkdir()
+    (ah_bc / "harnesses.json").write_text(json.dumps({
+        "x": {"dir": ".x", "instructions": "y-Z"},
+        "x-y": {"dir": ".xy", "instructions": "Z"},
+    }))
+    (h_bc / ".x/y-Z").write_text("from x\n")
+    (h_bc / ".xy/Z").write_text("from x-y\n")
+    bs(s_bc, h_bc, ah_bc, "--force", "--no-wiki")
+    bx = list((ah_bc / ".occams-agentic/backups").rglob("harness/x/instructions/y-Z"))
+    bxy = list((ah_bc / ".occams-agentic/backups").rglob("harness/x-y/instructions/Z"))
+    assert len(bx) == 1 and bx[0].read_text() == "from x\n" and len(bxy) == 1 and bxy[0].read_text() == "from x-y\n"
+    # Direct unit test of Bootstrap.backup(): symlinked ancestor refused, existing target/symlink gets unique suffix, .. refused
+    bs_code = re.search(r"<<'PY'\n(.*)\nPY\s*\Z", BOOTSTRAP.read_text(encoding="utf-8"), re.S).group(1)  # type: ignore[union-attr]
+    bs_ns: dict = {"__name__": "bootstrap_mod"}
+    exec(compile(bs_code, str(BOOTSTRAP), "exec"), bs_ns)
+    import argparse as _ap
+    b_case = TMP / "backup-unit"; b_ah = b_case / ".agents"; b_bdir = b_ah / ".occams-agentic/backups"
+    b_stamp = b_bdir / "20260101T000000Z"; b_stamp.mkdir(parents=True)
+    b_src = b_case / "orig.txt"; b_src.write_text("NEW BACKUP\n")
+    b_args = _ap.Namespace(dry_run=False, no_harness=True, no_wiki=True, force=False, with_=[], claude=False)
+    inst = bs_ns["Bootstrap"](s_bc, "9.9.9", b_ah, b_ah / ".occams-agentic", b_ah / ".occams-agentic/manifest.json", b_bdir, b_args)
+    inst.backup_stamp = "20260101T000000Z"
+    # Existing file and existing symlink at bpath -> never overwritten/followed; unique .2/.3 suffix used instead
+    ext_tgt = b_case / "ext-target.txt"; ext_tgt.write_text("UNTOUCHED\n")
+    (b_stamp / "AGENTS.md").write_text("FIRST\n")
+    os.symlink(ext_tgt, b_stamp / "AGENTS.md.2")
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        inst.backup("AGENTS.md", b_src)
+    assert (b_stamp / "AGENTS.md").read_text() == "FIRST\n" and ext_tgt.read_text() == "UNTOUCHED\n"
+    assert (b_stamp / "AGENTS.md.2").is_symlink() and (b_stamp / "AGENTS.md.3").read_text() == "NEW BACKUP\n"
+    # Symlinked ancestor inside stamp_dir -> fatal refusal, external dir untouched
+    ext_dir = b_case / "ext-dir"; ext_dir.mkdir()
+    os.symlink(ext_dir, b_stamp / "harness")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            inst.backup("harness/foo/instructions/AGENTS.md", b_src)
+        assert False, "expected backup through symlinked ancestor to fail"
+    except SystemExit as e:
+        assert e.code != 0 and list(ext_dir.iterdir()) == []
+    # Path traversal key refused
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            inst.backup("../escape.txt", b_src)
+        assert False, "expected traversal backup key to fail"
+    except SystemExit as e:
+        assert e.code != 0 and not (b_bdir / "escape.txt").exists()
+    ok("bootstrap backup safety: collision-free nested harness keys (x/y-Z vs x-y/Z), unique suffix on existing/symlink target, symlink-ancestor & traversal refusal")
+
+    # 15. Safe wiki bootstrap: pre-existing wiki/ lacking index.md preserves user file, user symlink, skips symlinked dir
+    c_wk, s_wk, h_wk, ah_wk = new_case("wiki-safe")
+    (s_wk / "wiki-template/overview.md").write_text("template overview\n")
+    (s_wk / "wiki-template/log.md").write_text("template log\n")
+    (s_wk / "wiki-template/raw").mkdir(parents=True)
+    (s_wk / "wiki-template/raw/README.md").write_text("template raw readme\n")
+    (s_wk / "wiki-template/sources").mkdir(parents=True)
+    (s_wk / "wiki-template/sources/tpl.md").write_text("template source\n")
+    os.symlink("overview.md", s_wk / "wiki-template/tpl-link.md")
+    wdir = ah_wk / "wiki"; wdir.mkdir(parents=True)
+    (wdir / "overview.md").write_text("USER OVERVIEW\n")
+    ext_log = c_wk / "ext-log.md"; ext_log.write_text("EXT LOG\n")
+    os.symlink(ext_log, wdir / "log.md")
+    ext_raw = c_wk / "ext-raw"; ext_raw.mkdir()
+    os.symlink(ext_raw, wdir / "raw")
+    out_wk = bs(s_wk, h_wk, ah_wk, "--no-harness")
+    assert "wiki/raw: exists and is not a real directory — skipped" in out_wk
+    assert (wdir / "index.md").read_text() == "# fixture wiki\n"
+    assert (wdir / "sources/tpl.md").read_text() == "template source\n"
+    assert (wdir / "tpl-link.md").is_symlink() and os.readlink(wdir / "tpl-link.md") == "overview.md"
+    assert (wdir / "overview.md").read_text() == "USER OVERVIEW\n"
+    assert (wdir / "log.md").is_symlink() and os.readlink(wdir / "log.md") == str(ext_log) and ext_log.read_text() == "EXT LOG\n"
+    assert (wdir / "raw").is_symlink() and list(ext_raw.iterdir()) == []
+    ok("bootstrap wiki safe walker: pre-existing wiki/ without index.md preserves user files/symlinks, skips symlinked dirs, preserves template symlinks")
 
 
 def test_prompts() -> None:
@@ -441,8 +531,8 @@ def test_prompts() -> None:
     bs(src, home, ah, "--force", "--claude", "--no-wiki")
     assert pi_notes.is_symlink() and os.path.realpath(pi_notes) == str(ah / "prompts/notes.md")
     assert ox_wiki.is_file() and not ox_wiki.is_symlink() and ox_wiki.read_text() == wiki_v1
-    assert any("custom pi notes" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/pi-prompts-notes.md"))
-    assert any("custom octet wiki" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/octet-prompts-wiki.md"))
+    assert any("custom pi notes" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/pi/prompts/notes.md"))
+    assert any("custom octet wiki" in p.read_text() for p in (ah / ".occams-agentic/backups").rglob("harness/octet/prompts/wiki.md"))
     assert sorted(p.name for p in (home / ".claude").iterdir()) == ["CLAUDE.md", "commands", "skills"]
     assert os.path.realpath(home / ".claude/commands/notes.md") == str(ah / "prompts/notes.md")
     assert os.path.realpath(home / ".claude/skills/alpha") == str(ah / "skills/alpha")
@@ -652,6 +742,18 @@ def test_project_init() -> None:
     idx_txt = (idx_ah / "wiki/index.md").read_text()
     assert "## Overview\n(none yet)\n" in idx_txt and "## Projects\n- [[idx-proj]] — idx-proj\n\n## Concepts\n" in idx_txt
     assert "### Projects\n- note\n" in idx_txt and "## Projects Archive\n- [[old]]\n" in idx_txt
+    # update_index(): ignore inline backtick code & fenced code blocks; recognize Markdown links without duplicating
+    code_proj, fence_proj, mdlink_proj = case / "code-app", case / "fence-app", case / "link-app"
+    for p in (code_proj, fence_proj, mdlink_proj): p.mkdir()
+    (idx_ah / "wiki/index.md").write_text(
+        "# Index\n\nExample: `[[code-app]]` and `[Link](projects/code-app.md)`.\n```\n- [[fence-app]]\n```\n\n"
+        "## Projects\n- [Link App](projects/link-app.md) — already linked\n"
+    )
+    for p in (code_proj, fence_proj, mdlink_proj):
+        assert run(pi + ["--project-path", str(p), "--no-local", "--quiet"], env=env_idx).returncode == 0
+    idx_txt2 = (idx_ah / "wiki/index.md").read_text()
+    assert "- [[code-app]] — code-app\n" in idx_txt2 and "- [[fence-app]] — fence-app\n" in idx_txt2
+    assert "[[link-app]]" not in idx_txt2 and idx_txt2.count("link-app") == 1
     # Symlink / non-dir / dangling-symlink refusal with zero partial mutation to global wiki
     ext_dir = case / "ext-target"; ext_dir.mkdir(); dangling_tgt = case / "never-created.txt"
     for cname, setup in (
@@ -679,10 +781,11 @@ def test_wiki_lint() -> None:
     run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "i", "--quiet"],
         env=clean_env(GIT_AUTHOR_DATE="2026-06-15T12:00:00Z", GIT_COMMITTER_DATE="2026-06-15T12:00:00Z"))
     (wl / "raw/README.md").write_text("# Raw\n"); (wl / "raw/articles/raw-doc.md").write_text("# Doc\n")
+    (wl / "raw/articles/comma, doc.md").write_text("# Comma Doc\n")
     (wl / "log.md").write_text("# Log\n"); (wl / "overview.md").write_text("# Overview\n")
     (wl / "index.md").write_text("# Index\n- [[overview]]\n- [[foo.v2]]\n- [[demo]]\n- [[raw/README]]\n- [[raw/articles/raw-doc]]\n- [[log]]\n")
     (wl / "concepts/foo.v2.md").write_text(
-        "---\nsummary: \"C# ok\" # trailing comment\ntype: concept # note\nmeta:\n  type: bogus\nrelated:\n  - overview # item comment\nsources: [raw/articles/raw-doc.md, https://example.com/raw/x, notes] # src\n"
+        "---\nsummary: \"C# ok\" # trailing comment\ntype: concept # note\ntags: [a, \"b, c\", 'd, ''e''']\nmeta:\n  type: bogus\nrelated:\n  - overview # item comment\nsources: [raw/articles/raw-doc.md, \"raw/articles/comma, doc.md\", \"Smith, Jane\", https://example.com/raw/x, notes] # src\n"
         "created: 2026-01-01 # c\nupdated: 2026-06-20 # u\n---\nSee [[overview]], [[raw/articles/raw-doc]], [[log]], `[[in]]`, `` ``` ``,\n"
         "```\n[[blk]]\n```\n````markdown\n```\n[[blk4]]\n```\n````\n~~~\n[[blktilde]]\n~~~\n"
     )
@@ -690,6 +793,14 @@ def test_wiki_lint() -> None:
     wl_cmd = [sys.executable, "-B", str(REPO / "scripts/wiki-lint.py")]
     clean = json.loads(run(wl_cmd + ["--wiki-dir", str(wl), "--json"]).stdout)
     assert clean["counts"]["error"] == 0 and clean["counts"]["warning"] == 0, clean
+    # Quote-aware YAML inline array splitting preserves quoted commas intact
+    wl_spec = importlib.util.spec_from_file_location("wiki_lint_mod", str(REPO / "scripts/wiki-lint.py"))
+    wl_mod = importlib.util.module_from_spec(wl_spec)  # type: ignore[arg-type]
+    sys.modules["wiki_lint_mod"] = wl_mod
+    wl_spec.loader.exec_module(wl_mod)  # type: ignore[union-attr]
+    fm_q = wl_mod.parse_frontmatter((wl / "concepts/foo.v2.md").read_text())
+    assert fm_q["tags"] == ["a", "b, c", "d, 'e'"], fm_q["tags"]
+    assert fm_q["sources"][1:3] == ["raw/articles/comma, doc.md", "Smith, Jane"], fm_q["sources"]
     (wl / "Clippings").mkdir(); (wl / "Untitled").mkdir(); (wl / "patterns").mkdir()
     (wl / "concepts/bad.md").write_text("---\nsummary: b\ntype: bogus\n---\nUse `` ``` `` then [[raw-doc]] [[nope]]\n```\n[[blk-after]]\n```\n")
     (wl / "concepts/empty-fm.md").write_text("---\n---\ntype: concept\ncreated: 2026-01-01\nupdated: 2026-06-20\n---\n[[overview]]\n")
@@ -959,6 +1070,16 @@ def test_media_clip() -> None:
     write_exec(b / "ffmpeg", '#!/usr/bin/env bash\n[[ "$*" == *"-encoders"* ]] && { echo libx264; exit 0; }\nhead -c 4096 /dev/zero > "${@: -1}"; echo "mock encode err" >&2; exit 1\n')
     r = run(MP + ["clip", str(vid), "--start", "0", "--end", "2", "--out", str(d / "bad.mp4"), "--max-mb", "0.001"], env=with_bin(b))
     assert r.returncode != 0 and "cannot fit 00:00-00:02 into 0.001 MB" in r.stderr and "mock encode err" in r.stderr and not (d / "bad.mp4").exists()
+    # Data-loss defenses: clip --out aliasing input (direct, symlink, hardlink) refused untouched; failed clip preserves pre-existing output
+    vid.write_bytes(b"ORIGINAL_VIDEO")
+    vid_sym, vid_hl = d / "vid-sym.mp4", d / "vid-hl.mp4"
+    os.symlink(vid, vid_sym); os.link(vid, vid_hl)
+    for alias in (vid, vid_sym, vid_hl):
+        r = run(MP + ["clip", str(vid), "--start", "0", "--end", "2", "--out", str(alias)], env=with_bin(b))
+        assert r.returncode != 0 and "must differ" in r.stderr and vid.read_bytes() == b"ORIGINAL_VIDEO", (alias, r.stderr)
+    keep_clip = d / "keep-clip.mp4"; keep_clip.write_bytes(b"KEEP_OLD_CLIP")
+    r = run(MP + ["clip", str(vid), "--start", "0", "--end", "2", "--out", str(keep_clip), "--max-mb", "0.001"], env=with_bin(b))
+    assert r.returncode != 0 and keep_clip.read_bytes() == b"KEEP_OLD_CLIP" and not list(d.glob("*.tmp.*"))
     for args, tok in ((["--start", "30", "--end", "10"], "--end must be after --start"), (["--start", "0", "--end", "5", "--max-mb", "0"], "--max-mb"),
                       (["--start", "abc", "--end", "5"], "invalid seconds value"), (["--start", "-5", "--end", "5"], "invalid seconds value")):
         r = run(MP + ["clip", str(vid), "--out", str(d / "x.mp4"), *args], env=with_bin(b))
@@ -1026,6 +1147,32 @@ printf muxed > "${{@: -1}}"
             "-map 3:0 -metadata:s:s:1 language=sr -c:s srt -disposition:s:0 default ") in multi
     r = mux("--subtitles", str(srt), "--out", str(d / "refuse.mp4"))
     assert r.returncode != 0 and "mock mux err" in r.stderr and "an .mkv output holds any codec" in r.stderr and not (d / "refuse.mp4").exists()
+    # Failed mux preserves pre-existing output file & leaves zero temp files; aliasing any input (e.g. dub/hardlink) refused
+    existing_out = d / "refuse-keep.mp4"; existing_out.write_bytes(b"PREEXISTING_MUX")
+    r = mux("--subtitles", str(srt), "--out", str(existing_out))
+    assert r.returncode != 0 and existing_out.read_bytes() == b"PREEXISTING_MUX" and not list(d.glob("*.tmp.*"))
+    dub_mp4 = d / "dub.mp4"; dub_mp4.write_bytes(b"DUB_DATA")
+    r = mux("--audio", str(dub_mp4), "--out", str(dub_mp4))
+    assert r.returncode != 0 and "must be a new .mkv" in r.stderr and dub_mp4.read_bytes() == b"DUB_DATA"
+    vid_hl = d / "vid-hardlink.mp4"; os.link(vid, vid_hl)
+    r = mux("--subtitles", str(srt), "--out", str(vid_hl))
+    assert r.returncode != 0 and "must be a new .mkv" in r.stderr
+    # Audio stream count from ffprobe (0, 1, 2 original streams) + ISO-639-1 -> ISO-639-2 language mapping on .mp4/.m4v/.mov
+    for count, want_a in (
+        (0, "-map 1:a:0 -metadata:s:a:0 language=srp -map 2:a:0 -disposition:a:1 0 -metadata:s:a:1 language=deu "),
+        (1, "-map 1:a:0 -disposition:a:1 0 -metadata:s:a:1 language=srp -map 2:a:0 -disposition:a:2 0 -metadata:s:a:2 language=deu "),
+        (2, "-map 1:a:0 -disposition:a:2 0 -metadata:s:a:2 language=srp -map 2:a:0 -disposition:a:3 0 -metadata:s:a:3 language=deu "),
+    ):
+        streams_json = json.dumps({"streams": [{"codec_type": "video"}, *({"codec_type": "audio"} for _ in range(count))]})
+        write_exec(b / "ffprobe", f"#!/usr/bin/env bash\necho '{streams_json}'\n")
+        (d / "ffmpeg.log").unlink(missing_ok=True)
+        de_dub = d / "lec.de.m4a"; de_dub.write_bytes(b"0")
+        r = mux("--audio", f"sr-Latn={dub}", "--audio", str(de_dub), "--subtitles", f"en={srt}", "--subtitles", f"xx={sr}", "--out", str(d / f"cnt{count}.mp4"))
+        assert r.returncode == 0, r.stderr
+        cmd_log = (d / "ffmpeg.log").read_text()
+        assert want_a in cmd_log, (count, cmd_log)
+        assert "-metadata:s:s:0 language=eng -map 4:0 -metadata:s:s:1 language=xx " in cmd_log, cmd_log
+    (b / "ffprobe").unlink()
     (d / "outline.json").write_text('{"sections": [{"title": "A", "start": "00:00"}]}')
     for args, tok in (([], "--subtitles, --audio, --chapters"), (["--subtitles", str(srt), "--out", str(d / "x.avi")], "must be a new .mkv"),
                       (["--subtitles", str(srt), "--out", str(vid)], "must be a new .mkv"), (["--subtitles", str(d / "no.srt"), "--out", str(d / "x.mkv")], "subtitles file not found"),
@@ -1093,10 +1240,11 @@ def test_media_fuse() -> None:
     assert [(s["frames"], s["lines"]) for s in json.loads((d / "silent/index.json").read_text())["sections"]] == [(1, 0), (1, 0)]
     (d / "yt.vtt").write_text("WEBVTT\nKind: captions\n\n00:00:01.000 --> 00:00:03.000 align:start position:0%\nhello<00:00:01.500><c> world</c>\n\n"
                               "00:00:03.000 --> 00:00:03.010 align:start position:0%\nhello world\n\n"
-                              "00:00:03.010 --> 00:00:05.000 align:start position:0%\nhello world\nthis<00:00:03.500><c> is</c><00:00:04.000><c> new</c>\n")
+                              "00:00:03.010 --> 00:00:05.000 align:start position:0%\nhello world\nthis<00:00:03.500><c> is</c><00:00:04.000><c> new</c>\n\n"
+                              "00:01:05.000 --> 00:01:07.000 align:start position:0%\nthis is new\n")
     (d / "fw.json").write_text(json.dumps({"segments": [{"start": 1.0, "end": 3.0, "text": " JSON one "}, {"start": 4.0, "end": 5.0, "text": ""}]}))
     (d / "cpp.json").write_text(json.dumps({"transcription": [{"timestamps": {"from": "00:00:02,000", "to": "00:00:04,000"}, "offsets": {"from": 2000, "to": 4000}, "text": " cpp one"}]}))
-    for name, want in (("yt.vtt", ["[00:01] hello world", "[00:03] this is new"]), ("fw.json", ["[00:01] JSON one"]), ("cpp.json", ["[00:02] cpp one"])):
+    for name, want in (("yt.vtt", ["[00:01] hello world", "[00:03] this is new", "[01:05] this is new"]), ("fw.json", ["[00:01] JSON one"]), ("cpp.json", ["[00:02] cpp one"])):
         r = fuse("--outline", str(d / "one.json"), "--transcript", str(d / name), "--out", str(d / f"fmt-{name}"))
         assert r.returncode == 0, (name, r.stderr)
         assert json.loads((d / f"fmt-{name}/01.json").read_text())["timeline"][0]["lines"] == want, name
@@ -1445,10 +1593,20 @@ class WhisperModel:
         got = re.findall(r"^(\d\S+) --> (\d\S+)$", (o_rs / "bursts.srt").read_text(), re.M) if r.returncode == 0 else []
         secs = [[int(t[3:5]) * 60 + float(t[6:].replace(",", ".")) for t in pair] for pair in got]
         assert len(secs) == 2 and all(abs(a - b) < 0.05 for a, b in zip(secs[0] + secs[1], (1.9, 4.2, 8.9, 11.2))), (r.stderr, got)
-    # A backend that exits 0 without writing is an error, never a phantom transcript; an empty transcript is flagged
+    # A backend that exits 0 without writing is an error, never a phantom or stale pre-existing transcript; an empty transcript is flagged
     b_none = mkbin("none", True); write_exec(b_none / "whisper-cli", "#!/usr/bin/env bash\nexit 0\n")
     r = run([tr, "-m", str(model), "-o", str(TMP / "onone"), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
     assert r.returncode != 0 and "wrote no srt output" in r.stderr and r.stdout == "" and not list(t_cpp.iterdir())
+    stale_dir = TMP / "ostale"; stale_dir.mkdir()
+    stale_srt = stale_dir / "my lecture.srt"
+    stale_body = " 1\n00:00:00,000 --> 00:00:05,000\n stale line\n"
+    stale_srt.write_text(stale_body)
+    r = run([tr, "-m", str(model), "-o", str(stale_dir), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
+    assert r.returncode != 0 and "wrote no srt output" in r.stderr and r.stdout == "" and stale_srt.read_text() == stale_body
+    # Partial --format all (backend writes only txt, omits srt): fails atomically without clobbering existing output dir
+    write_exec(b_none / "whisper-cli", '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == "-of" ]] && echo " fresh" > "$2.txt"; shift; done\n')
+    r = run([tr, "-m", str(model), "-f", "all", "-o", str(stale_dir), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
+    assert r.returncode != 0 and "wrote no srt output" in r.stderr and not (stale_dir / "my lecture.txt").exists() and stale_srt.read_text() == stale_body
     write_exec(b_none / "whisper-cli", '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == "-of" ]] && : > "$2.srt"; shift; done\n')
     r = run([tr, "-m", str(model), "-o", str(TMP / "onone"), str(mp4)], env=clean_env(TMPDIR=str(t_cpp), PATH=str(b_none)))
     assert r.returncode == 0 and "is empty" in r.stderr and r.stdout.strip() == str(TMP / "onone/my lecture.srt")
@@ -1567,6 +1725,12 @@ def test_subs() -> None:
     (d / "outline.json").write_text(json.dumps({"sections": [{"title": "Uvod"}, {"title": "Centralna razlika", "start": "00:19"}, {"title": "Past the end", "start": 540}]}))
     r = split("--out", str(d / "by-section"), "--outline", str(d / "outline.json"))
     assert r.stdout.splitlines() == ["01.txt  00:01-00:19  cues 1-4  Uvod", "02.txt  00:19-00:31  cues 5-5  Centralna razlika"], r.stdout + r.stderr
+    # Identical dialogue a minute apart keeps BOTH cues, while rolling adjacent repeats still deduplicate
+    rep = d / "rep.vtt"
+    rep.write_text("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nYes.\n\n00:00:03.000 --> 00:00:03.020\nYes.\n\n"
+                   "00:00:03.020 --> 00:00:05.000\nYes.\nNext line.\n\n00:01:05.000 --> 00:01:07.000\nNext line.\n")
+    assert run(SP + ["split", str(rep), "--out", str(d / "rep-out")]).returncode == 0
+    assert (d / "rep-out/01.txt").read_text().splitlines()[1:] == ["1| Yes.", "2| Next line.", "3| Next line."]
 
     # join: source timings kept, a word may sit in the neighbouring cue, a long line becomes timed two-line cues, [?] is collected
     (w / "01.en.txt").write_text("# a header is ignored\n1| Good afternoon. Today we cover numerical differentiation.\n2| We start from the Taylor series and derive the\n"
@@ -1961,9 +2125,13 @@ def test_repo_hygiene() -> None:
         keys = re.findall(r"^([A-Za-z_-]+):", fm.group(1), re.M)
         assert keys[:2] == ["name", "description"] and set(keys) <= {"name", "description", "compatibility"}, (sm, keys)
         assert re.search(rf"^name:\s*{re.escape(sk_dir.name)}\s*$", fm.group(1), re.M), sm
-        desc = " ".join(re.search(r"^description:(.*?)(?=^[A-Za-z_-]+:|\Z)", fm.group(1), re.S | re.M).group(1).replace(">", "", 1).split())  # type: ignore[union-attr]
-        assert "Use when" in desc and "Do not use" in desc and len(desc) <= 200, (sm, len(desc))
+        raw_desc = re.search(r"^description:(.*?)(?=^[A-Za-z_-]+:|\Z)", fm.group(1), re.S | re.M).group(1)  # type: ignore[union-attr]
+        assert re.match(r"[ \t]*>-[ \t]*\n", raw_desc), f"{sm}: description must use YAML strip-chomping '>-' (no trailing newline)"
+        desc = " ".join(re.sub(r"^\s*>-\s*", "", raw_desc).split())
+        assert "Use when" in desc and "Do not use" in desc and len(desc) <= 200 and not desc.endswith("\n"), (sm, len(desc))
         assert len(txt.splitlines()) <= 160, f"{sm} exceeds the 160-line skill budget"
+    assert "[no speech]" in (SKILLS / "take-notes/SKILL.md").read_text(encoding="utf-8")
+    assert "re-read from disk" in (REPO / "prompts/notes.md").read_text(encoding="utf-8")
     routes = {"audio-analysis": ("video-analysis", "take-notes", "translate-media"), "video-analysis": ("audio-analysis", "take-notes"),
               "take-notes": ("audio-analysis", "video-analysis"), "translate-media": ("audio-analysis", "take-notes")}
     for name, others in routes.items():  # each media skill names its neighbours as the place for out-of-scope requests

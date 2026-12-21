@@ -1,6 +1,6 @@
 ---
 name: audio-analysis
-description: >
+description: >-
   Transcribe speech with Whisper. Use when asked for a transcript, subtitles, or what was said. Do not use
   for visuals (use video-analysis), notes (use take-notes), or translation (use translate-media).
 compatibility: >

@@ -1,6 +1,6 @@
 ---
 name: take-notes
-description: >
+description: >-
   Timestamped notes from a recording. Use when asked for lecture, talk, meeting, or podcast notes, or a
   write-up. Do not use for transcripts (use audio-analysis) or visuals (use video-analysis).
 compatibility: >
@@ -49,7 +49,7 @@ Point `SRT` at a transcript that already exists — user-supplied, a `subtitles.
 
 It takes minutes on long recordings: allow a generous timeout or run it in the background. Add `--denoise` for noisy audio and `--download-model` if it reports a missing model (≈1.6 GB; tell the user). Then read the first, middle, and last ~30 lines.
 
-**Gate:** the transcript is coherent, in the expected language, and reaches the end of the recording.
+**Gate:** the transcript is coherent, in the expected language, and reaches the end of the recording — or, for music-only/speechless audio, note `[no speech]` and switch to `silent` mode (proceed visually from scenes/frames).
 
 ## 3. Scenes — skip in `audio` mode; run alongside step 2
 
@@ -81,7 +81,7 @@ python3 "$SKILL/scripts/media.py" fuse --outline "$WORK/outline.json" --transcri
 
 `fuse` rejects unordered sections and any quote not found in its section, then writes one bundle per section (`NN.json`): time-stamped quotes plus a `timeline` of spans, each pairing the `keyframe` on screen with the `lines` spoken over it.
 
-**Gate:** `fuse` exits 0 and every section has lines (and frames, in `visual` mode).
+**Gate:** `fuse` exits 0 and every section has lines (in `silent` or `[no speech]` recordings, omit `--transcript` and require frames instead; in `visual` mode, require both).
 
 ## 5. Write
 

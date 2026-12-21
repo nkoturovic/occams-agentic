@@ -6,6 +6,28 @@ from __future__ import annotations
 import argparse, datetime as dt, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
+
+
+def strip_code(text: str) -> str:
+    out: list[str] = []
+    fence_char, fence_len = "", 0
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        if fence_char:
+            stripped = line.lstrip(" ")
+            if len(line) - len(stripped) <= 3 and stripped.startswith(fence_char * fence_len):
+                if not stripped.lstrip(fence_char).strip(" \t"):
+                    fence_char, fence_len = "", 0
+            continue
+        if m := FENCE_OPEN_RE.match(line):
+            marker, info = m.group(1), m.group(2)
+            if marker[0] == "~" or "`" not in info:
+                fence_char, fence_len = marker[0], len(marker)
+                continue
+        out.append(INLINE_CODE_RE.sub("", line))
+    return "\n".join(out)
+
 
 def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-") or "project"
@@ -43,7 +65,10 @@ def project_page_text(slug: str, name: str, path: Path, local: bool) -> str:
 
 def update_index(index_path: Path, slug: str, name: str, dry_run: bool) -> bool:
     text = index_path.read_text(encoding="utf-8") if index_path.exists() else "# Wiki Index\n\n## Projects\n"
-    if re.search(rf"(?<!!)\[\[(?:projects/)?{re.escape(slug)}(?:\.md)?(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]", text):
+    stripped = strip_code(text)
+    esc = re.escape(slug)
+    if (re.search(rf"(?<!!)\[\[\s*/?(?:projects/)?{esc}(?:\.md)?(?:#[^\]|]*)?(?:\|[^\]]*)?\s*\]\]", stripped)
+            or re.search(rf"(?<!!)\[[^\]\n]+\]\(\s*<?(?:\./)?(?:projects/)?{esc}(?:\.md)?(?:#[^)>\s]*)?>?(?:\s+\"[^\"\n]*\")?\s*\)", stripped)):
         return False
     m = re.search(r"^## Projects[ \t]*$", text, flags=re.MULTILINE)
     if not m:
