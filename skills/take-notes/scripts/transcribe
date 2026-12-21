@@ -5,7 +5,7 @@
 set -euo pipefail
 
 MODEL="${WHISPER_MODEL:-large-v3-turbo}"
-MODEL_DIR="${WHISPER_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/occams-agentic/models/whisper}"
+MODEL_DIR="${WHISPER_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/whisper.cpp}"
 LANGUAGE="auto" FORMAT="srt" OUTPUT_DIR="." THREADS="" PROMPT=""
 DOWNLOAD_MODEL=false DENOISE=false INPUT="" TMP_DIR="" TMP_MODEL="" MODEL_PATH="" CHILD_PID=""
 EXTRA_ARGS=()

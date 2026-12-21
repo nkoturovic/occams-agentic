@@ -88,6 +88,31 @@ def read_manifest(path: Path) -> tuple[str, str, dict[str, str]]:
     return "ok", inst, parsed
 
 
+def load_harnesses(*sources: Path) -> dict[str, dict]:
+    """Harness registry: the repo's harnesses.json, then the user's (same name overrides, null removes).
+    An entry names a config dir under $HOME and what to place in it: {"dir", "instructions"?, "prompts"?, "skills"?,
+    "label"?, "copy"? (regular files instead of symlinks), "opt_in"? (wired only with --with NAME)}."""
+    name_ok = lambda v: isinstance(v, str) and bool(re.fullmatch(r"[A-Za-z0-9._-]+", v)) and v not in (".", "..")
+    table: dict[str, dict] = {}
+    for src in sources:
+        if lstat_mode(src)[0] != "reg": continue
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except Exception as e:
+            die(f"{src}: invalid JSON ({e})")
+        if not isinstance(data, dict): die(f"{src}: expected an object of harness entries")
+        for name, h in data.items():
+            if h is None:
+                table.pop(name, None); continue
+            if not (name_ok(name) and isinstance(h, dict) and set(h) <= {"label", "dir", "instructions", "prompts", "skills", "copy", "opt_in"}
+                    and isinstance(h.get("dir"), str) and all(name_ok(part) for part in h["dir"].split("/"))
+                    and all(name_ok(h[k]) for k in ("instructions", "prompts", "skills") if k in h)
+                    and isinstance(h.get("label", ""), str) and all(isinstance(h.get(k, False), bool) for k in ("copy", "opt_in"))):
+                die(f"{src}: invalid harness entry {name!r}")
+            table[name] = h
+    return table
+
+
 def resolve_home(repo_root: str) -> tuple[Path, Path, Path, Path]:
     home = os.environ.get("HOME", "")
     raw = os.environ.get("AGENTS_HOME") or (os.path.join(home, ".agents") if home else "")
@@ -158,6 +183,10 @@ def run_uninstall(ah: Path, mdir: Path, mfile: Path, dry_run: bool) -> int:
 class Bootstrap:
     def __init__(self, repo: Path, ver: str, ah: Path, mdir: Path, mfile: Path, bdir: Path, args: argparse.Namespace) -> None:
         self.repo, self.ver, self.ah, self.mdir, self.mfile, self.bdir, self.args = repo, ver, ah, mdir, mfile, bdir, args
+        self.harnesses = {} if args.no_harness else load_harnesses(repo / "harnesses.json", ah / "harnesses.json")
+        self.opted = set(args.with_) | ({"claude"} if args.claude else set())
+        if unknown := sorted(self.opted - set(self.harnesses)) if not args.no_harness else []:
+            die(f"unknown harness {', '.join(unknown)} (known: {', '.join(sorted(self.harnesses))})")
         self.c = dict(installs=0, updates=0, skips=0, prunes=0, backups=0, warnings=0)
         self.backup_stamp, self.old_installed = "", ""
         self.old_managed, self.new_managed, self.src_path = {}, {}, {}
@@ -360,56 +389,50 @@ class Bootstrap:
             else:
                 self.warn(f"{dest}: directory or special file — skipped")
 
-        if "AGENTS.md" in self.new_managed:
-            agents_md, src_md = self.ah / "AGENTS.md", self.repo / "AGENTS.md"
-            shash = self.new_managed["AGENTS.md"]
-            symlinks = [
-                ("Antigravity/Gemini CLI", home / ".gemini", "GEMINI.md", "gemini-GEMINI.md", None),
-                ("Codex", home / ".codex", "AGENTS.md", "codex-AGENTS.md", None),
-                ("Pi", home / ".pi" / "agent", "AGENTS.md", "pi-AGENTS.md", home / ".pi"),
-            ]
-            if self.args.claude:
-                symlinks.append(("Claude Code", home / ".claude", "CLAUDE.md", "claude-CLAUDE.md", None))
-            for label, parent, fname, bkey, guard in symlinks:
-                if guard and guard.is_symlink(): header(); self.warn(f"{label}: {guard} is a symlink — skipped"); continue
-                pk, _ = lstat_mode(parent)
-                if pk == "missing": continue
-                header()
-                if pk != "dir": self.warn(f"{label}: {parent} is not a real directory — skipped"); continue
-                wire_symlink(label, parent / fname, agents_md, bkey, shash)
-
-            # Octet opens ~/.octet/AGENTS.md with O_NOFOLLOW — must be a regular file, never a symlink
-            octet_dir = home / ".octet"
-            ok_kind, _ = lstat_mode(octet_dir)
-            if ok_kind != "missing":
-                header()
-                if ok_kind != "dir": self.warn(f"Octet: {octet_dir} is not a real directory — skipped")
-                else: wire_copy("Octet", octet_dir / "AGENTS.md", src_md, "octet-AGENTS.md", shash, self.old_managed.get("AGENTS.md"))
-
-        managed_prompts = [rel for rel in sorted(self.new_managed) if rel.startswith("prompts/") and rel.endswith(".md")]
-        if managed_prompts:
-            prompt_targets = [
-                ("OpenCode", home / ".config" / "opencode", "commands", "opencode-commands", home / ".config", "link"),
-                ("Pi", home / ".pi" / "agent", "prompts", "pi-prompts", home / ".pi", "link"),
-                ("Octet", home / ".octet", "prompts", "octet-prompts", None, "copy"),
-            ]
-            for label, root, sub, bprefix, guard, mode in prompt_targets:
-                if guard and guard.is_symlink(): header(); self.warn(f"{label} prompts: {guard} is a symlink — skipped"); continue
-                rk, _ = lstat_mode(root)
-                if rk == "missing": continue
-                header()
-                if rk != "dir": self.warn(f"{label} prompts: {root} is not a real directory — skipped"); continue
-                pdir = root / sub
-                pk, _ = lstat_mode(pdir)
-                if pk == "missing":
-                    if not self.args.dry_run: pdir.mkdir()
-                elif pk != "dir":
-                    self.warn(f"{label} prompts: {pdir} is not a real directory — skipped"); continue
-                for rel in managed_prompts:
-                    fname, src, target, shash = Path(rel).name, self.src_path[rel], self.ah / rel, self.new_managed[rel]
-                    bkey = f"{bprefix}-{fname}"
-                    if mode == "link": wire_symlink(f"{label} prompt", pdir / fname, target, bkey, shash)
-                    else: wire_copy(f"{label} prompt", pdir / fname, src, bkey, shash, self.old_managed.get(rel))
+        prompts = [rel for rel in sorted(self.new_managed) if rel.startswith("prompts/") and rel.endswith(".md")]
+        skills = [sk for sk in self.shipped_skills if f"skills/{sk}/SKILL.md" in self.new_managed]
+        for name, h in self.harnesses.items():
+            if h.get("opt_in") and name not in self.opted: continue
+            label, root, kind = h.get("label") or name, home, "dir"
+            for part in h["dir"].split("/"):  # every component must be a real directory: never follow a link out of $HOME
+                root = root / part
+                kind = lstat_mode(root)[0]
+                if kind != "dir": break
+            if kind == "missing": continue  # harness not installed: never create its directory
+            header()
+            if kind != "dir": self.warn(f"{label}: {root} is not a real directory — skipped"); continue
+            copy = bool(h.get("copy"))  # e.g. Octet opens its files with O_NOFOLLOW: regular files, never symlinks
+            if "instructions" in h and "AGENTS.md" in self.new_managed:
+                dest, shash, bkey = root / h["instructions"], self.new_managed["AGENTS.md"], f"{name}-{h['instructions']}"
+                if copy: wire_copy(label, dest, self.repo / "AGENTS.md", bkey, shash, self.old_managed.get("AGENTS.md"))
+                else: wire_symlink(label, dest, self.ah / "AGENTS.md", bkey, shash)
+            for sub, items in (("prompts", prompts), ("skills", skills)):
+                if sub not in h or not items: continue
+                if sub == "skills" and copy:
+                    self.warn(f"{label} skills: copy-mode harnesses cannot take skill links — skipped"); continue
+                tdir = root / h[sub]
+                tk, _ = lstat_mode(tdir)
+                if tk == "missing":
+                    if not self.args.dry_run: tdir.mkdir()
+                elif tk != "dir":
+                    self.warn(f"{label} {sub}: {tdir} is not a real directory — skipped"); continue
+                if sub == "prompts":
+                    for rel in items:
+                        fname, shash, bkey = Path(rel).name, self.new_managed[rel], f"{name}-{h[sub]}-{Path(rel).name}"
+                        if copy: wire_copy(f"{label} prompt", tdir / fname, self.src_path[rel], bkey, shash, self.old_managed.get(rel))
+                        else: wire_symlink(f"{label} prompt", tdir / fname, self.ah / rel, bkey, shash)
+                else:
+                    for sk in items:  # a skill is linked as a directory; anything already there is left alone
+                        dest, target = tdir / sk, self.ah / "skills" / sk
+                        dk, _ = lstat_mode(dest)
+                        if dk == "missing":
+                            print(f"LINK: {label} skill ({dest} -> {target})")
+                            if not self.args.dry_run: os.symlink(target, dest)
+                            self.c["installs"] += 1
+                        elif dk == "link" and os.path.realpath(os.path.join(str(tdir), os.readlink(dest))) == str(target):
+                            print(f"SKIP: {label} skill ({dest} already linked)"); self.c["skips"] += 1
+                        else:
+                            self.warn(f"{dest}: exists and is not a link to {target} — skipped")
 
     def bootstrap_wiki(self) -> None:
         if self.args.no_wiki: return
@@ -499,10 +522,11 @@ def main() -> int:
         ("--force", "Overwrite conflicting harness files (backing up first)"),
         ("--no-wiki", "Skip install-once wiki template bootstrap"),
         ("--no-harness", "Skip wiring installed harness directories"),
-        ("--claude", "Opt-in: wire ~/.claude/CLAUDE.md when ~/.claude/ exists"),
+        ("--claude", "Alias for --with claude: wire ~/.claude/CLAUDE.md when ~/.claude/ exists"),
         ("--version", "Print version and exit"),
     ):
         p.add_argument(flag, action="store_true", help=h)
+    p.add_argument("--with", dest="with_", action="append", default=[], metavar="NAME", help="Wire an opt-in harness from harnesses.json (repeatable)")
     args = p.parse_args(sys.argv[2:])
     if args.version: print(f"occams-agentic {ver}"); return 0
     if args.uninstall and args.update: die("--uninstall cannot be combined with --update")

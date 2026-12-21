@@ -16,7 +16,7 @@ compatibility: <Optional concise tool/runtime prerequisites>
 Concise workflow steps, runnable commands, and verification gates.
 ```
 
-Helpers the workflow runs live beside it in `skills/<name>/scripts/`.
+Helpers the workflow runs live beside it in `skills/<name>/scripts/`; detail needed only in some cases goes in `skills/<name>/references/`.
 
 ## Rules
 
@@ -27,6 +27,6 @@ Helpers the workflow runs live beside it in `skills/<name>/scripts/`.
 
 ## Discovery, Shadowing & Verification
 
-Codex, Pi, OpenCode v2, Octet, and T3 Code discover `~/.agents/skills/**/SKILL.md` natively; Antigravity/Gemini CLI can link desired skills into their local skills dir. Harness-local skills always shadow `~/.agents/skills/` by name.
+Codex, GitHub Copilot, Pi, OpenCode v2, Octet, and T3 Code discover `~/.agents/skills/**/SKILL.md` natively (and a repository's `.agents/skills/`); Antigravity/Gemini CLI can link desired skills into their local skills dir. Harness-local skills always shadow `~/.agents/skills/` by name.
 
 Before shipping: verify YAML frontmatter parses and matches directory name, confirm harness discovery, run the skill from a bare copy of its directory, and test one positive and one negative trigger phrase.

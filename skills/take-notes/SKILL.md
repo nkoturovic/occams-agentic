@@ -103,17 +103,12 @@ Correct evident transcription slips of names and terms against the screen; mark 
 
 ### Note format
 
-Start with YAML frontmatter (`title`, `type`, `source`, `speakers`, `date`, `duration`, `language`, `tags` — known fields only), a one-paragraph abstract, then one `## N. Title` per section opening with its time range. Separate sections with `---`. End with `## Summary` (the 5–10 takeaways) and `## References` (works, links, and people mentioned). Math goes in `$…$` / `$$…$$` with LaTeX commands, never Unicode symbols.
+Start with YAML frontmatter (`title`, `type`, `source`, `speakers`, `date`, `duration`, `language`, `tags` — known fields only) and a short overview, then one `## Title` per section opening with its time range, sections separated by `---`. End with `## Summary` (the 5–10 takeaways) and `## Related` (works, links, and people mentioned). Cite the time after every quote and key statement. Math goes in `$…$` / `$$…$$` with LaTeX commands, never Unicode symbols.
 
-| Element | Markdown (default) | Obsidian |
-|---|---|---|
-| Time range | `▶ 12:40 – 21:05` | `[[<vault path>/recording.mp4#t=760\|▶ 12:40 – 21:05]]` — start seconds only; plain text if the recording is outside the vault |
-| Frame | `![Fourier coefficients](slides/frame_017.jpg)` | `![[<vault path of $OUT>/slides/frame_017.jpg\|600]]` |
-| Quote | `> "…" — Speaker, 12:40` | `> [!quote] Speaker, 12:40` |
-| Callout | `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` | `> [!note]`, `[!tip]`, `[!important]`, `[!warning]`, `[!question]`, titled in the recording's language |
-| Link | `[text](#heading)` | `[[#Heading]]`, `[[Other note]]` |
+- **Obsidian** — follow `references/obsidian.md` exactly: clickable time links at three levels, typed properties, callouts with fixed meanings, reusable blocks.
+- **Markdown** — time range `▶ 12:40 – 21:05` and citations `(13:02)`, linked when the recording has a URL (`https://youtu.be/<id>?t=760`); frames `![Fourier coefficients](slides/frame_017.jpg)`; quotes `> "…" — Speaker, 13:02`; callouts `> [!NOTE]` what the speaker adds beyond the screen (and `Editor:` clarifications), `[!TIP]` example or practical advice, `[!IMPORTANT]` definition, decision, or stated emphasis, `[!WARNING]` pitfall, limitation, or unclear audio.
 
-Callouts accent prose, never replace it: `note` intuition, context, or an `Editor:` clarification · `tip` example or practical trick · `important` key claim, decision, or stated emphasis · `warning` pitfall, limitation, or unclear audio · `question` open question. Quote only what `fuse` verified. Obsidian timestamp links need the Media Extended plugin: say so if `.obsidian/plugins/` lacks it.
+Callouts accent prose, never replace it, and quotes are only those `fuse` verified.
 
 ### Genres
 
@@ -132,7 +127,7 @@ Callouts accent prose, never replace it: `note` intuition, context, or an `Edito
 Give the note to an independent reviewer with fresh context (a subagent or separate session; if neither exists, re-read it from disk against the sources yourself). The reviewer checks it against the transcript and keyframes:
 
 1. **Grounded** — in at least three sections, every claim, quote, formula, and described visual traces to a transcript line or a frame, or is marked `Editor:`.
-2. **Complete** — all outline sections in order with correct time ranges; no thin sections; genre blocks, Summary, and References present.
+2. **Complete** — all outline sections in order with correct time ranges; no thin sections; genre blocks, Summary, and Related present.
 3. **Renders** — frontmatter parses, every embed and link resolves, LaTeX and code are valid, no placeholders remain.
 
 Findings are `MUST-FIX`, `SHOULD-FIX`, or `NIT`. Fix and re-review until the verdict is `APPROVE` with no open `MUST-FIX`.

@@ -71,6 +71,7 @@ def make_fixture_repo(dst: Path) -> Path:
     for d in ("bin", "skills/alpha/nested", "skills/beta", "scripts", "conventions", "wiki-template"):
         (dst / d).mkdir(parents=True, exist_ok=True)
     shutil.copy2(BOOTSTRAP, dst / "bin/bootstrap.sh")
+    shutil.copy2(REPO / "harnesses.json", dst / "harnesses.json")
     os.chmod(dst / "bin/bootstrap.sh", 0o755)
     (dst / "VERSION").write_text("9.9.9-test\n")
     (dst / "AGENTS.md").write_text("fixture AGENTS.md v1\n")
@@ -342,7 +343,7 @@ def test_bootstrap() -> None:
 
     # 12. Multi-harness wiring, --no-wiki, --no-harness, --claude, --force, Octet O_NOFOLLOW!
     case, src, home, ah = new_case("harnesses")
-    for d in (".gemini", ".codex", ".pi/agent", ".octet", ".claude"):
+    for d in (".gemini", ".codex", ".copilot", ".pi/agent", ".octet", ".claude"):
         (home / d).mkdir(parents=True)
     # --no-wiki + --no-harness create neither wiki nor harness files
     bs(src, home, ah, "--no-wiki", "--no-harness")
@@ -352,7 +353,7 @@ def test_bootstrap() -> None:
     assert "skipping harness wiring" in out and not (home / ".gemini/GEMINI.md").exists()
     # Real wiring: Antigravity/Gemini CLI, Codex, Pi symlinked; Octet regular file; Claude untouched!
     out = bs(src, home, ah)
-    for rel in (".gemini/GEMINI.md", ".codex/AGENTS.md", ".pi/agent/AGENTS.md"):
+    for rel in (".gemini/GEMINI.md", ".codex/AGENTS.md", ".copilot/copilot-instructions.md", ".pi/agent/AGENTS.md"):
         p = home / rel
         assert p.is_symlink() and os.path.realpath(p) == str(ah / "AGENTS.md"), rel
     octet_md = home / ".octet/AGENTS.md"
@@ -392,7 +393,7 @@ def test_bootstrap() -> None:
     assert "special file — skipped" in bs(src, home, ah) and stat.S_ISFIFO(os.lstat(octet_md).st_mode)
     shutil.rmtree(home / ".octet"); ext_o = case / "ext-octet"; ext_o.mkdir(); os.symlink(ext_o, home / ".octet")
     assert "not a real directory — skipped" in bs(src, home, ah) and not (ext_o / "AGENTS.md").exists()
-    ok("bootstrap multi-harness wiring: Gemini/Codex/Pi, Octet O_NOFOLLOW/symlink/FIFO/dir guards, opt-in --claude, --force, --no-wiki/--no-harness")
+    ok("bootstrap multi-harness wiring: Gemini/Codex/Copilot/Pi, Octet O_NOFOLLOW/symlink/FIFO/dir guards, opt-in --claude, --force, --no-wiki/--no-harness")
 
 
 def test_prompts() -> None:
@@ -488,6 +489,57 @@ def test_prompts() -> None:
     (s2 / "prompts/wiki.md").write_text(wiki_v1); bs(s2, h2, a2, "--no-wiki")
     assert "removed file prompts/wiki.md" in bs(s2, h2, a2, "--uninstall") and not (a2 / "prompts/wiki.md").exists()
     ok("bootstrap prompts: manifest v2, OpenCode/Pi symlinks, Octet O_NOFOLLOW copies, identical/custom/--force/idempotent/dry-run/Firewall A/no-early-return")
+
+
+def test_harness_registry() -> None:
+    """Harness support is data, not code: the shipped harnesses.json merged with the user's ~/.agents/harnesses.json."""
+    shipped = json.loads((REPO / "harnesses.json").read_text())
+    assert sorted(shipped) == ["claude", "codex", "copilot", "gemini", "octet", "opencode", "pi"]
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    assert all(f"| `~/{h['dir']}` |" in readme for h in shipped.values())  # the README table is the registry, nothing more
+    case, src, home, ah = new_case("registry")
+    (src / "prompts").mkdir(); (src / "prompts/notes.md").write_text("---\ndescription: n\n---\nbody\n")
+    for d in (".acme/agent", ".codex", ".zed", ".copybox"): (home / d).mkdir(parents=True)
+    ah.mkdir()
+    user = ah / "harnesses.json"
+    user.write_text(json.dumps({
+        "acme": {"label": "Acme", "dir": ".acme/agent", "instructions": "RULES.md", "prompts": "cmds", "skills": "skills"},
+        "zed": {"dir": ".zed", "instructions": "AGENTS.md", "opt_in": True},
+        "copybox": {"dir": ".copybox", "instructions": "AGENTS.md", "skills": "skills", "copy": True},
+        "codex": None,
+    }))
+    snap = snapshot(home)
+    out = bs(src, home, ah, "--dry-run", "--no-wiki")
+    assert snapshot(home) == snap and all(tok in out for tok in ("LINK: Acme (", "LINK: Acme prompt (", "LINK: Acme skill ("))
+    out = bs(src, home, ah, "--no-wiki")
+    acme = home / ".acme/agent"
+    # A harness nobody coded for: instructions, prompts, and skills arrive through three lines of JSON
+    assert os.path.realpath(acme / "RULES.md") == str(ah / "AGENTS.md") and os.path.realpath(acme / "cmds/notes.md") == str(ah / "prompts/notes.md")
+    assert sorted(p.name for p in (acme / "skills").iterdir()) == ["alpha", "beta"] and (acme / "skills/alpha").is_symlink()
+    assert (acme / "skills/alpha/SKILL.md").read_text() == "alpha skill\n" and (acme / "skills/alpha/nested/deep.md").is_file()
+    assert not (home / ".codex/AGENTS.md").exists()  # a shipped default removed with null
+    assert not (home / ".zed/AGENTS.md").exists()  # opt-in entries wait for --with
+    assert (home / ".copybox/AGENTS.md").is_file() and not (home / ".copybox/AGENTS.md").is_symlink()  # copy mode writes regular files
+    assert "copy-mode harnesses cannot take skill links" in out and not (home / ".copybox/skills").exists()
+    assert "harnesses.json" not in manifest(ah)["managed"] and user.is_file()  # the user's registry is theirs: never managed
+    out = bs(src, home, ah, "--no-wiki", "--with", "zed")
+    assert (home / ".zed/AGENTS.md").is_symlink() and all(tok in out for tok in ("SKIP: Acme (", "SKIP: Acme prompt (", "SKIP: Acme skill ("))
+    assert "unknown harness nope" in bs(src, home, ah, "--no-wiki", "--with", "nope", expect_ok=False)
+    # Whatever already sits where a skill link would go is never replaced, even with --force
+    (acme / "skills/beta").unlink(); (acme / "skills/beta").mkdir(); (acme / "skills/beta/mine.md").write_text("mine\n")
+    out = bs(src, home, ah, "--no-wiki", "--force")
+    assert "is not a link to" in out and (acme / "skills/beta/mine.md").read_text() == "mine\n"
+    # A broken registry stops the run before anything is written; --no-harness never reads it
+    with (src / "AGENTS.md").open("a") as fh: fh.write("pending change\n")
+    for bad in ({"x": {"dir": "../escape"}}, {"x": {"dir": "/abs"}}, {"x": {"dir": ".x", "instructions": "a/b"}}, {"x": {"dir": ".x", "bogus": 1}},
+                {"x": {"dir": ".x", "copy": "yes"}}, {"x": {}}, {"x": "text"}, {"bad name": {"dir": ".x"}}, ["list"]):
+        user.write_text(json.dumps(bad))
+        out = bs(src, home, ah, "--no-wiki", expect_ok=False)
+        assert ("invalid harness entry" in out or "expected an object" in out) and "Traceback" not in out, (bad, out)
+    user.write_text("{not json")
+    assert "invalid JSON" in bs(src, home, ah, "--no-wiki", expect_ok=False) and "pending change" not in (ah / "AGENTS.md").read_text()
+    assert "UPDATE: AGENTS.md" in bs(src, home, ah, "--no-wiki", "--no-harness") and "pending change" in (ah / "AGENTS.md").read_text()
+    ok("bootstrap harness registry: user-defined harness (instructions, prompts, skill links), null/opt-in/copy, safe failures")
 
 
 def test_project_init() -> None:
@@ -612,6 +664,12 @@ esac
 
 def with_bin(b: Path, **extra: str | None) -> dict[str, str]:
     return clean_env(PATH=f"{b}:{os.environ['PATH']}", **extra)
+
+
+def load_media_module():
+    spec = importlib.util.spec_from_file_location("media_tool", str(MEDIA_PY))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
 
 
 class ApiServer:
@@ -1040,8 +1098,7 @@ def test_media_analyze() -> None:
     assert r.returncode != 0 and "mock decode err" in r.stderr and "0.0 MB" not in r.stderr and "Traceback" not in r.stderr
     assert "scale=-2:'min(720,trunc(ih/2)*2)'" in (bf / "ffmpeg.log").read_text()
 
-    spec = importlib.util.spec_from_file_location("media_tool", str(MEDIA_PY))
-    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    mod = load_media_module()
     assert mod.DEFAULT_MODEL == "~google/gemini-flash-latest"
     orig = dict(os.environ)
     try:
@@ -1197,6 +1254,7 @@ class WhisperModel:
     write_exec(b_dl / "curl", '#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do [[ "$1" == "-o" ]] && { printf partial > "$2"; shift 2; } || shift; done; exit 22\n')
     r = run([tr, "--download-model", "-m", "tiny", "-o", str(o_cpp), str(mp4)], env=clean_env(TMPDIR=str(t_dl), XDG_DATA_HOME=str(xdg), WHISPER_MODEL_DIR=None, PATH=str(b_dl)))
     assert r.returncode == 22 and not list(t_dl.iterdir()) and not list(xdg.rglob("*.tmp.*"))
+    assert f"Downloading https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin -> {xdg}/whisper.cpp/ggml-tiny.bin" in r.stderr
 
     b_ff, t_ff = mkbin("ff"), TMP / "tff"; t_ff.mkdir()
     write_exec(b_ff / "whisper-cli", CPP)
@@ -1369,10 +1427,13 @@ def test_skill_bundles() -> None:
             by_name.setdefault(tool, []).append(p)
         referenced = set(re.findall(r"scripts/([A-Za-z0-9._-]+)", text))
         assert referenced <= set(bundled), f"{sk.name}/SKILL.md references scripts it does not bundle: {referenced - set(bundled)}"
+        extras = sorted(p.relative_to(sk).as_posix() for p in sk.rglob("*") if p.is_file() and p.name != "SKILL.md" and p.parent.name != "scripts")
+        assert all(f"`{rel}`" in text for rel in extras), f"{sk.name} ships files its SKILL.md never points to: {extras}"
+        assert set(re.findall(r"`(references/[A-Za-z0-9._/-]+)`", text)) <= set(extras), f"{sk.name}/SKILL.md points to a missing reference"
         for p in [sk / "SKILL.md", *(sk / "scripts" / t for t in bundled)]:  # nothing may reach outside the skill directory
             body = p.read_text(encoding="utf-8")
-            for banned in ("~/.agents", "AGENTS_HOME", "$HOME/.agents", "bootstrap.sh", "../"):
-                assert banned not in body or sk.name not in MEDIA_SKILLS, f"{p} depends on {banned!r}"
+            for banned in ("~/.agents", "agents_home", "$home/.agents", "bootstrap.sh", "../", "occams"):  # generic skills name no framework
+                assert banned not in body.lower() or sk.name not in MEDIA_SKILLS, f"{p} depends on {banned!r}"
     assert {t: sorted(p.parent.parent.name for p in ps) for t, ps in by_name.items()} == {
         "transcribe": ["audio-analysis", "take-notes"], "media.py": ["take-notes", "video-analysis"]}
     for tool, copies in by_name.items():
@@ -1381,6 +1442,35 @@ def test_skill_bundles() -> None:
     for tr in by_name["transcribe"]:
         assert run(["bash", "-n", str(tr)]).returncode == 0
     ok("skill bundles: every referenced script is bundled and executable, no outside dependencies, vendored copies byte-identical")
+
+
+def test_obsidian_definition() -> None:
+    """The Obsidian note definition obeys its own rules, and media.py prints times in the form the player accepts."""
+    text = (SKILLS / "take-notes/references/obsidian.md").read_text(encoding="utf-8")
+    examples = re.findall(r"^```markdown\n(.*?)^```", text, re.S | re.M)
+    assert len(examples) == 1
+    note = examples[0]
+    fm = re.match(r"\A---\n(.*?)\n---\n", note, re.S)
+    assert fm and re.findall(r"^([a-z]+):", fm.group(1), re.M) == ["title", "type", "date", "speakers", "duration", "language", "source", "transcript", "series", "episode", "tags"]
+    props = dict(line.split(": ", 1) for line in fm.group(1).splitlines())
+    assert all(re.fullmatch(r'\["\[\[[^\]]+\]\]"\]|"\[\[[^\]]+\]\]"', props[k]) for k in ("source", "transcript", "series"))  # quoted wikilinks
+    assert all(re.fullmatch(r"[a-z0-9-]+(/[a-z0-9-]+)*", tag) for tag in props["tags"].strip("[]").split(", "))
+    # Time links: one spelling of the recording, start-only fragments in the plugin's grammar, label starting with the same time
+    player_time = re.compile(r"\d+(?:\.\d+)?|[0-5]\d:[0-5]\d|\d+:[0-5]\d:[0-5]\d")  # seconds | MM:SS | H:MM:SS, as Media Extended parses them
+    links = re.findall(r"\[\[([^\]|#]+)#t=([^\]|]+)\|([^\]]+)\]\]", note)
+    assert len(links) >= 6 and {target for target, _, _ in links} == {"Lecture 10.mp4"}
+    for _, frag, label in links:
+        assert player_time.fullmatch(frag) and label.removeprefix("\u25b6 ").startswith(frag), (frag, label)
+    assert len(re.findall(r"^\[\[[^\]]+\|\u25b6 [\d:]+ \u2013 [\d:]+\]\]$", note, re.M)) == len(re.findall(r"^## (?!Summary|Related)", note, re.M))  # one range per section
+    assert not re.search(r"\(\u2248?\d{1,2}:\d{2}\)", note)  # no plain-text times
+    # Headings are clean; callouts come from the defined set; reusable statements carry a block ID on its own line
+    assert not [h for h in re.findall(r"^#+ (.+)$", note, re.M) if re.match(r"[\d\u25b6]", h)]
+    defined = re.findall(r"^\s+\| `\[!([a-z]+)\]-?` \|", text, re.M)
+    assert len(defined) == len(set(defined)) == 10 and set(re.findall(r"^> \[!([a-z]+)\]", note, re.M)) <= set(defined)
+    assert re.search(r"\n\n\^[a-z0-9-]+\n\n", note)
+    mod = load_media_module()
+    assert all(player_time.fullmatch(mod.clock(t)) for t in (0, 9, 59, 60, 599, 3599, 3600, 45296, 86399))
+    ok("Obsidian note definition: example obeys its own rules; clock() matches the player's time grammar")
 
 
 def test_real_repo_install() -> None:
@@ -1472,6 +1562,7 @@ def main() -> int:
     try:
         test_bootstrap()
         test_prompts()
+        test_harness_registry()
         test_project_init()
         test_wiki_lint()
         test_media_probe()
@@ -1483,6 +1574,7 @@ def main() -> int:
         test_transcribe()
         test_standalone_skills()
         test_skill_bundles()
+        test_obsidian_definition()
         test_real_repo_install()
         test_repo_hygiene()
         print(f"\nALL {CASES} CASES PASSED")

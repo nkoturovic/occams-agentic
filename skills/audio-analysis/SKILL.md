@@ -42,7 +42,7 @@ Subtitles need no further step: mpv, VLC, and most players load a `.srt` that si
 
 The first one available runs:
 
-1. `whisper-cli` / `whisper-cpp` — whisper.cpp; fastest, GPU-capable; models live in `WHISPER_MODEL_DIR`.
+1. `whisper-cli` / `whisper-cpp` — whisper.cpp; fastest, GPU-capable; models live in `WHISPER_MODEL_DIR` (default `~/.local/share/whisper.cpp`).
 2. Python `faster_whisper` module — CPU `int8` or CUDA `float16`, with voice-activity filtering when `onnxruntime` is installed.
 3. `whisper-ctranslate2`, `faster-whisper`, or `whisper` on `PATH`.
 4. `nix run "$WHISPER_NIX_FLAKE"` — only when that variable is set.
